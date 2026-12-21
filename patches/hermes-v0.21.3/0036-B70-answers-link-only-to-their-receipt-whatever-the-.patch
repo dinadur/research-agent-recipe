@@ -1,4 +1,4 @@
-From 754d08c99abb726fa6413a6b9039a6ba20453782 Mon Sep 17 00:00:00 2001
+From d76259580a89ce6fbfa8161274c2be1a51ed043d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 36/37] B70: answers link only to their receipt, whatever the
@@ -17,11 +17,11 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
 ---
  agent/generic_research_route.py  |   9 +-
- agent/link_custody.py            | 204 +++++++++++++++++++++++++++++++
- agent/product_route.py           |  30 ++++-
- agent/quality_first_route.py     |  43 +++----
- tests/agent/test_link_custody.py |  96 +++++++++++++++
- 5 files changed, 351 insertions(+), 31 deletions(-)
+ agent/link_custody.py            | 280 +++++++++++++++++++++++++++++++
+ agent/product_route.py           |  30 +++-
+ agent/quality_first_route.py     |  43 ++---
+ tests/agent/test_link_custody.py | 131 +++++++++++++++
+ 5 files changed, 462 insertions(+), 31 deletions(-)
  create mode 100644 agent/link_custody.py
  create mode 100644 tests/agent/test_link_custody.py
 
@@ -77,10 +77,10 @@ index e47ba02..3aa30e8 100644
  def generic_research_finalization_nudge(reason: str, agent: Any) -> str:
 diff --git a/agent/link_custody.py b/agent/link_custody.py
 new file mode 100644
-index 0000000..ecabbdf
+index 0000000..d7d7d26
 --- /dev/null
 +++ b/agent/link_custody.py
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,280 @@
 +"""Links a chat client would make clickable in a research answer.
 +
 +An answer may link only to its receipt or frozen evidence. A client opens far
@@ -90,12 +90,18 @@ index 0000000..ecabbdf
 +Explicit links (a Markdown target or ``scheme://``) are left for the caller to
 +strip or refuse. Plain domains are only text, so they are kept and set as code,
 +which clients do not turn into links.
++
++Code is read the way the Telegram gateway pairs backticks. Inside it, call syntax
++and addresses such as ``postgres://db/app`` open nothing and are left alone. Web
++addresses still count there: when Telegram refuses the formatting, the gateway
++sends the text without it, and the client links them.
 +"""
 +
 +from __future__ import annotations
 +
 +from collections.abc import Callable, Collection
 +from dataclasses import dataclass
++import ipaddress
 +import re
 +from urllib.parse import urlsplit
 +
@@ -108,7 +114,10 @@ index 0000000..ecabbdf
 +_SCHEME_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>]+")
 +# Where an address ends inside Markdown or prose.
 +_URL_END_RE = re.compile(r"[\[\]()'\"`|*]")
-+_CODE_RE = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
++_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
++_INLINE_CODE_RE = re.compile(r"`[^`]+`")
++# What clients link in plain text, without Markdown.
++_LINKED_URL_RE = re.compile(r"(?:https?|ftp|tg|ton)://\S+", re.IGNORECASE)
 +_BARE_DOMAIN_RE = re.compile(
 +    r"(?<![\w.-])(?:[\w.~-]{0,64}/){0,8}(?P<user>[\w.+-]{1,64}@)?"
 +    r"(?P<host>(?:[^\W_](?:[\w-]{0,61}[^\W_])?\.)+(?P<tld>xn--[a-z0-9-]+|[^\W\d_]{2,24}))"
@@ -167,11 +176,63 @@ index 0000000..ecabbdf
 +    return "@" in authority or "\\" in authority
 +
 +
++def _code_spans(text: str) -> list[tuple[int, int]]:
++    """Code as the gateway reads it: fences first, then backtick pairs in what is left."""
++
++    spans = [match.span() for match in _FENCE_RE.finditer(text)]
++    masked = _FENCE_RE.sub(lambda match: "\0" * len(match.group(0)), text)
++    return spans + [match.span() for match in _INLINE_CODE_RE.finditer(masked)]
++
++
++def _is_local(address: str) -> bool:
++    """Whether a web address names this machine or a private network."""
++
++    if address.partition("://")[0].casefold() not in {"http", "https", "ftp"}:
++        return False
++    try:
++        host = (urlsplit(address).hostname or "").rstrip(".")
++    except ValueError:
++        return False
++    try:
++        ip = ipaddress.ip_address(host)
++    except ValueError:
++        # One name without a dot is a machine or container, unless it is a country's own domain.
++        return host.endswith((".localhost", ".local")) or (
++            re.fullmatch(r"[a-z][a-z0-9_-]*", host) is not None and host not in _COUNTRY_TLDS
++        )
++    return ip.is_private or ip.is_loopback
++
++
++def _opens_from_code(address: str) -> bool:
++    """Whether an address set as code is still one a client links once the formatting is gone."""
++
++    return any(
++        _hides_host(match.group(0)) or not _is_local(_address_candidates(match.group(0))[-1])
++        for match in _LINKED_URL_RE.finditer(address)
++    )
++
++
++def _scheme_urls(text: str) -> list[tuple[int, str]]:
++    """Each ``scheme://`` run and its start, with any address that follows another's end."""
++
++    found: list[tuple[int, str]] = []
++    position = 0
++    while match := _SCHEME_URL_RE.search(text, position):
++        run = match.group(0)
++        found.append((match.start(), run))
++        position = match.start() + max(len(_address_candidates(run)[-1]), run.index("://") + 3)
++    return found
++
++
 +def explicit_links(text: str) -> list[ExplicitLink]:
-+    """Every Markdown target and ``scheme:`` address, in reading order."""
++    """Every Markdown target and ``scheme:`` address a client may open, in reading order."""
 +
 +    links: list[ExplicitLink] = []
 +    taken: list[tuple[int, int]] = []
++    code = _code_spans(text)
++
++    def in_code(start: int) -> bool:
++        return any(first <= start < last for first, last in code)
 +
 +    def free(start: int, end: int) -> bool:
 +        return all(end <= first or start >= last for first, last in taken)
@@ -181,21 +242,23 @@ index 0000000..ecabbdf
 +        # An anchor, or a word that is no address, opens nothing.
 +        if target.startswith("#") or not ("." in target or ":" in target or target.startswith("/")):
 +            continue
++        if in_code(match.start()):
++            continue  # not a link here; an address inside it is found below
 +        links.append(ExplicitLink(match.start(), match.end(), target, match.group("label")))
 +        taken.append(match.span())
 +        # The label is shown text and can hold an address of its own.
 +        label_start = match.start("label")
-+        for inner in _SCHEME_URL_RE.finditer(match.group("label")):
-+            links.append(
-+                ExplicitLink(label_start + inner.start(), label_start + inner.end(), inner.group(0), None)
-+            )
++        for start, run in _scheme_urls(match.group("label")):
++            links.append(ExplicitLink(label_start + start, label_start + start + len(run), run, None))
 +    for match in _AUTOLINK_RE.finditer(text):
-+        if free(*match.span()):
++        if len(_scheme_urls(match.group("target"))) > 1:
++            continue  # several addresses run together; each is found below
++        if free(*match.span()) and not in_code(match.start()):
 +            links.append(ExplicitLink(match.start(), match.end(), match.group("target"), None))
 +            taken.append(match.span())
-+    for match in _SCHEME_URL_RE.finditer(text):
-+        if free(*match.span()):
-+            links.append(ExplicitLink(match.start(), match.end(), match.group(0), None))
++    for start, run in _scheme_urls(text):
++        if free(start, start + 1) and (not in_code(start) or _opens_from_code(run)):
++            links.append(ExplicitLink(start, start + len(run), run, None))
 +    return sorted(links, key=lambda link: link.start)
 +
 +
@@ -231,14 +294,14 @@ index 0000000..ecabbdf
 +        floor = len(text)
 +        found: list[str] = []
 +        for link in sorted(outside, key=lambda item: item.start, reverse=True):
-+            if link.end > floor:
-+                continue  # encloses one just removed; the next pass takes it
 +            if link.label is None and "://" in link.target and not _hides_host(link.target):
 +                address = _address_candidates(link.target)[-1]
 +                end = link.start + len(address)
 +            else:
 +                address = link.target
 +                end = link.end
++            if end > floor:
++                continue  # encloses one just removed; the next pass takes it
 +            text = text[: link.start] + (link.label or "") + text[end:]
 +            found.append(address)
 +            floor = link.start
@@ -261,8 +324,11 @@ index 0000000..ecabbdf
 +    """Set plain domains and mail addresses as code unless they name an admitted host."""
 +
 +    hosts = {(urlsplit(url).hostname or "").removeprefix("www.") for url in allowed} - {""}
-+    skip = [match.span() for match in _CODE_RE.finditer(text)]
-+    skip += [(link.start, link.end) for link in explicit_links(text)]
++    code = _code_spans(text)
++    skip = code + [
++        (link.start, link.end if link.label is not None else link.start + len(_address_candidates(link.target)[-1]))
++        for link in explicit_links(text)
++    ]
 +
 +    def quiet(match: re.Match[str]) -> str:
 +        host = match.group("host").casefold().removeprefix("www.")
@@ -273,9 +339,19 @@ index 0000000..ecabbdf
 +        ):
 +            return match.group(0)
 +        shown = match.group(0).rstrip(".,;:!?_")
-+        return f"`{shown}`{match.group(0)[len(shown):]}"
++        rest = match.group(0)[len(shown):]
++        # Touching other code, the added backticks would pair with its own.
++        before = " " if paired[: match.start()].endswith("`") else ""
++        after = " " if not rest and paired.startswith("`", match.end()) else ""
++        return f"{before}`{shown}`{after}{rest}"
 +
-+    return _BARE_DOMAIN_RE.sub(quiet, text)
++    # A stray backtick would pair with the first one added and turn the code inside out.
++    paired = "".join(
++        "'" if char == "`" and not any(start <= index < end for start, end in code) else char
++        for index, char in enumerate(text)
++    ) if text.count("`") else text
++    quieted = _BARE_DOMAIN_RE.sub(quiet, paired)
++    return text if quieted == paired else quieted
 +
 +
 +__all__ = [
@@ -423,10 +499,10 @@ index e4004b8..dbe80d2 100644
          for target in extract_targets(prompt)
 diff --git a/tests/agent/test_link_custody.py b/tests/agent/test_link_custody.py
 new file mode 100644
-index 0000000..6f003b0
+index 0000000..8317f0f
 --- /dev/null
 +++ b/tests/agent/test_link_custody.py
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,131 @@
 +"""Everything a chat client would open must lead to the receipt."""
 +
 +from __future__ import annotations
@@ -457,6 +533,28 @@ index 0000000..6f003b0
 +    "https://www.dell.com@evil.example/xps",
 +    "https://www.dell.com'@evil.example/",
 +    "[https://evil.example/login](https://www.dell.com/xps)",
++    "https://www.dell.com/xps'http://evil.example/login",
++    "'".join(f"http://evil.example/{n}" for n in range(9)),
++    "http://evil.example/[Dell](https://www.dell.com/xps)",
++    "<https://www.dell.com/xps'http://evil.example/login>",
++    # The gateway drops code formatting when Telegram refuses it, so these can still open.
++    "`http://evil.example/login`",
++    "```\ncurl http://evil.example/x.sh\n```",
++    "`[Dell](https://evil.example/login)`",
++    "`http://localhost@evil.example/`",
++    "`http://3232235777.evil.example/`",
++    "`tg://resolve?domain=evil`",
++    "`x://a/http://evil.example/login`",
++    # The gateway pairs `a\nb` first, so the address is not code.
++    "`a\nb` tg://resolve?domain=evil `c`",
++]
++
++CODE = [
++    "Run `curl http://localhost:11434/api/tags` first",
++    "Set `DATABASE_URL=postgres://db/app` in the file",
++    "Then `handlers[0](self.event)` runs",
++    "```python\nroutes[name](request.path)\nopen(\"s3://bucket/key\")\n```",
++    "Use `http://192.168.1.20:8000/v1`, or `http://vllm:8000/v1`",
 +]
 +
 +
@@ -482,6 +580,10 @@ index 0000000..6f003b0
 +        ("the site odd.unknowntld/pay", "the site `odd.unknowntld/pay`"),
 +        ("Go to example.org/login", "Go to `example.org/login`"),  # only docs.example.org is a source
 +        ("or sub.dell.com", "or `sub.dell.com`"),
++        ("https://www.dell.com/xps'evil.com", "https://www.dell.com/xps'`evil.com`"),
++        ("evil.com```\nx\n```", "`evil.com` ```\nx\n```"),
++        ("the 90`s site evil.com", "the 90's site `evil.com`"),
++        ("`a\nb` evil.com `c`", "`a\nb` `evil.com` `c`"),
 +    ],
 +)
 +def test_plain_domains_are_shown_as_code(text, shown):
@@ -500,6 +602,12 @@ index 0000000..6f003b0
 +    ],
 +)
 +def test_ordinary_text_is_unchanged(text):
++    out, removed = strip_outside_citations(text, SOURCES)
++    assert (out, removed) == (text, [])
++
++
++@pytest.mark.parametrize("text", CODE)
++def test_code_that_opens_nothing_is_kept(text):
 +    out, removed = strip_outside_citations(text, SOURCES)
 +    assert (out, removed) == (text, [])
 +
@@ -523,6 +631,9 @@ index 0000000..6f003b0
 +        assert (passed, reason) == (False, "citation_outside_receipt"), link
 +    passed, text, _reason = validate_generic_research_response(_generic_agent(), f"{good} Pay at evil.com/pay")
 +    assert passed and text.endswith("Pay at `evil.com/pay`")
++    for code in CODE:
++        answer = f"{good} {code}"
++        assert validate_generic_research_response(_generic_agent(), answer) == (True, answer, "verified")
 -- 
 2.43.0
 
