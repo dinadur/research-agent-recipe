@@ -1,4 +1,4 @@
-From b28c362ffdccc13b317e7353b1eee9ee72becb3a Mon Sep 17 00:00:00 2001
+From 6b67a7162948f6ab5315b7ccca935f7ae2d7b526 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 37/37] B70: travel turns run, read, fetch and publish only
@@ -27,21 +27,21 @@ Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
 ---
  agent/agent_init.py                           |   3 +
  agent/generic_research_route.py               |  11 +-
- agent/research_contract.py                    | 178 ++++++++++++--
+ agent/research_contract.py                    | 178 +++++++++++--
  agent/research_loop.py                        |   2 +
  agent/research_session.py                     |   3 +
  agent/research_turn_context.py                |  12 +
  agent/research_url_custody.py                 | 188 ++++++++++++++
- agent/travel_approval.py                      | 231 ++++++++++++++++++
+ agent/travel_approval.py                      | 234 ++++++++++++++++++
  agent/travel_terminal_policy.py               |   6 +
  agent/verified_tool_delivery.py               |  24 +-
  .../agent/test_generic_research_open_ended.py |   4 +
  tests/agent/test_generic_research_route.py    |   3 +
  tests/agent/test_research_extract_custody.py  |  88 +++++++
- tests/agent/test_travel_approval.py           | 183 ++++++++++++++
+ tests/agent/test_travel_approval.py           | 192 ++++++++++++++
  tests/agent/test_travel_custody.py            | 228 +++++++++++++++++
  tests/agent/test_travel_route.py              |  17 +-
- 16 files changed, 1148 insertions(+), 33 deletions(-)
+ 16 files changed, 1160 insertions(+), 33 deletions(-)
  create mode 100644 agent/research_url_custody.py
  create mode 100644 agent/travel_approval.py
  create mode 100644 tests/agent/test_research_extract_custody.py
@@ -661,16 +661,16 @@ index 0000000..06a9f6b
 +]
 diff --git a/agent/travel_approval.py b/agent/travel_approval.py
 new file mode 100644
-index 0000000..df1ace7
+index 0000000..2775dd4
 --- /dev/null
 +++ b/agent/travel_approval.py
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,234 @@
 +"""Operator approval of one delivered travel preview.
 +
 +The controller ends its turn with a hash-bound preview that asks the operator to
 +approve publication. ``publish_travel.py`` is admitted only on the turn that
 +carries that approval, and only for the receipt of the last delivered preview
-+with the bytes it had when the preview was delivered.
++with the SHA-256 the controller printed beside that preview.
 +"""
 +
 +from __future__ import annotations
@@ -773,32 +773,37 @@ index 0000000..df1ace7
 +        receipt = Path(str(run_dir)).expanduser() / RECEIPT_NAME
 +        if not _absolute_path_under_travel_raw(str(receipt)):
 +            return None
-+        return delivery[0], receipt.resolve(), travel_ready_receipt_sha256(output) or ""
++        digest = travel_ready_receipt_sha256(output)
++        return (delivery[0], receipt.resolve(), digest) if digest else None
 +    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
 +        return None
++
++
++def _delivered_preview(
++    agent: Any, tool_calls: Sequence[Any], tool_results: Sequence[Mapping[str, Any]]
++) -> DeliveredTravelPreview | None:
++    found = _delivery_receipt(tool_calls, tool_results)
++    if found is None:
++        return None
++    return DeliveredTravelPreview(
++        str(getattr(agent, "session_id", "") or ""), found[0], str(found[1]), found[2]
++    )
 +
 +
 +def record_delivered_travel_preview(
 +    agent: Any, tool_calls: Sequence[Any], tool_results: Sequence[Mapping[str, Any]]
 +) -> None:
-+    """Remember which receipt bytes the preview being delivered stands for."""
++    """Remember which receipt the preview being delivered stands for.
 +
-+    agent._travel_delivered_preview = None
-+    found = _delivery_receipt(tool_calls, tool_results)
-+    digest = _receipt_sha256(found[1]) if found is not None else None
-+    if found is not None and digest is not None:
-+        agent._travel_delivered_preview = DeliveredTravelPreview(
-+            str(getattr(agent, "session_id", "") or ""), found[0], str(found[1]), digest
-+        )
++    The digest is the one the controller printed. Hashing the file here instead
++    would accept a receipt that changed since the controller wrote it.
++    """
++
++    agent._travel_delivered_preview = _delivered_preview(agent, tool_calls, tool_results)
 +
 +
 +def _preview_from_history(agent: Any, history: Any) -> DeliveredTravelPreview | None:
-+    """Recover the last preview from the transcript after a gateway restart.
-+
-+    The bytes seen at delivery are gone, so the digest the controller printed has
-+    to be the SHA-256 of the receipt file. If it is not, publication is refused
-+    and the operator can ask for a new run.
-+    """
++    """Recover the last preview from the transcript after a gateway restart."""
 +
 +    if not isinstance(history, (list, tuple)):
 +        return None
@@ -814,11 +819,9 @@ index 0000000..df1ace7
 +            if not isinstance(follower, Mapping) or follower.get("role") != "tool":
 +                break
 +            results.append(follower)
-+        found = _delivery_receipt(calls, results)
-+        if found is not None and found[2]:
-+            return DeliveredTravelPreview(
-+                str(getattr(agent, "session_id", "") or ""), found[0], str(found[1]), found[2]
-+            )
++        preview = _delivered_preview(agent, calls, results)
++        if preview is not None:
++            return preview
 +    return None
 +
 +
@@ -881,9 +884,9 @@ index 0000000..df1ace7
 +        )
 +    if _receipt_sha256(Path(preview.receipt_path)) != preview.receipt_sha256:
 +        return (
-+            "The approved receipt is missing or changed after its preview was "
-+            "delivered. Nothing was published. Run the controller again for a new "
-+            "preview."
++            "The approved receipt is missing, or its SHA-256 is not the "
++            "receipt_sha256 the controller printed with the preview, so it changed "
++            "since. Nothing was published. Run the controller again for a new preview."
 +        )
 +    return None
 +
@@ -1115,10 +1118,10 @@ index 0000000..111a935
 +    assert _canonical_url("https://vendor.example:70000/") == ""
 diff --git a/tests/agent/test_travel_approval.py b/tests/agent/test_travel_approval.py
 new file mode 100644
-index 0000000..8f6e13b
+index 0000000..7e58da8
 --- /dev/null
 +++ b/tests/agent/test_travel_approval.py
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,192 @@
 +"""The travel publisher needs the operator's approval of one delivered preview."""
 +
 +from __future__ import annotations
@@ -1266,6 +1269,15 @@ index 0000000..8f6e13b
 +    agent = travel.new_agent()
 +    record_delivered_travel_preview(agent, run.calls, run.results)
 +    run.receipt.write_text("{}", encoding="utf-8")
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2")
++    assert "changed" in travel.publish(agent, run).message
++
++
++def test_receipt_changed_before_the_preview_was_recorded_is_refused(travel):
++    run = Run(travel.raw, "run-1")
++    agent = travel.new_agent()
++    run.receipt.write_text("{}", encoding="utf-8")
++    record_delivered_travel_preview(agent, run.calls, run.results)
 +    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2")
 +    assert "changed" in travel.publish(agent, run).message
 +

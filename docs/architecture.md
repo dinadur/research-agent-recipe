@@ -23,8 +23,8 @@ route.
 Everything else is an ordinary Hermes conversation.
 
 Approving a travel page: reply `yes` right after the preview, or `publish it` later in the session, with nothing else
-in the message. The approval covers that preview's receipt only. After a gateway restart the approval still works if
-your controller prints the receipt file's own SHA-256 as `receipt_sha256`; otherwise run the research again.
+in the message. The approval covers that preview's receipt only. Your controller has to print the receipt file's own
+SHA-256 as `receipt_sha256`: the publisher is refused when the file does not match it.
 
 The travel route depends on a pinned external travel-planning skill and controller script, which this recipe does
 not ship. The patches keep it so that the series applies unchanged; treat it as an example of the same pattern.
