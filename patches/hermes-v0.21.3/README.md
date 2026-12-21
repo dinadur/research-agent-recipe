@@ -2,7 +2,7 @@
 
 - **Upstream:** https://github.com/NousResearch/hermes-agent (MIT, Nous Research).
 - **Base commit:** `345cd2b057` "chore(release): v0.21.3".
-- **Patches:** 34, in order, produced with `git format-patch`.
+- **Patches:** 37, in order, produced with `git format-patch`.
 
 ## Apply
 
@@ -33,7 +33,9 @@ Results on the published series:
   and verified delivery): 511 passed, 2 skipped, 1 failed (0001-0018);
 - after 0019-0033, every test file matching product_route, generic_research, research_contract, travel_route,
   verified_tool, research_harness, research_loop, quality_first, groundedness or repair_fetch (15 files) plus the routing corpus, session-switch, publisher and busy-queue tests: 626 passed,
-  1 skipped, with a pinned controller copy present.
+  1 skipped, with a pinned controller copy present;
+- after 0034-0037, the travel, research, product, generic, link, quality-first, verified-delivery and B70 test files
+  plus the Tavily and URL-safety tests: 849 passed, 8 skipped, 1 failed (the pin test below).
 
 The one failure, `test_research_harness_travel_runner.py::test_installed_controller_matches_accepted_pin`, needs a
 pinned copy of an external travel-planning skill (`B70_MIGRATION_TRAVEL_PIN`), which is not part of this recipe.
@@ -76,6 +78,9 @@ pinned copy of an external travel-planning skill (`B70_MIGRATION_TRAVEL_PIN`), w
 | 0032 | Controller fetches the missing manufacturer page before withholding | After the repair round, a missing official page is searched and extracted by the controller once per turn, behind the repair-fetch switch |
 | 0033 | Drop leaked planning text from product answers | Working notes and earlier drafts before the final answer are cut; with no clean final draft the answer fails validation |
 | 0034 | Travel terminal gate refuses shell expansion; `/update` off by default | The travel gate refuses any `$` (shlex did not expand `${IFS}`, so `python3${IFS}-c${IFS}'...'/ls` passed as `ls`) and allows ls, pwd, stat and sha256sum only as bare commands; `gateway.allow_update_command` now defaults to false, so a chat `/update` can't move the gateway past the preflight commit pin unless you set it to true |
+| 0035 | Direct extract checks the address it connects to | The Tavily fallback fetch uses the client that checks the address it dials, on every redirect as well. It used to look the name up twice, so a name that changed its answer in between reached a private address |
+| 0036 | Answers link only to their receipt, whatever the scheme | The link checks saw `https://` only. Every scheme, Markdown target and `user@host` form now counts: the product route unlinks what is outside the receipt, the generic route withholds. Plain domains that are not a source's host are shown as code, which chat clients do not link |
+| 0037 | Travel turns run, read, fetch and publish only what was checked | The travel gate binds the words it checked, each quoted, so bash can't expand braces, globs or `~` into another program. `read_file` and `search_files` work only inside the vault. `web_extract` fetches only URLs a search returned, enforced at the gate on the travel, product and generic routes. The travel publisher needs the operator's approval of the last delivered preview, for that receipt with unchanged bytes |
 
 Each patch's commit message has the evidence behind the change (failing turns, replay counts, test counts).
 

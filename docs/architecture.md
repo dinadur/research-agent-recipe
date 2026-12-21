@@ -18,9 +18,13 @@ route.
 |---|---|---|---|
 | Product research (`agent/product_route.py`, `gateway/product_routing.py`) | Buying/comparison intent plus a product or constraint signal ("best … under $300", "compare A, B and C", "recommend") | `web_search`, `web_extract`; the receipt command is issued by the controller | One answer, or a withheld message. Publication to the wiki needs a separate, explicit approval turn |
 | Generic research (`agent/generic_research_route.py`) | Research intent ("research", "investigate", "look up", "find current/official …") without product intent | `skill_view` (only `reliable-research`), `web_search`, `web_extract`, the exact receipt command | One answer of at most 900 words; if the request explicitly asks to save to the wiki, the controller saves it as a new, unreviewed note |
-| Travel publication (`agent/travel_route.py`, `gateway/travel_routing.py`) | Explicit trip, itinerary, destination or travel-wiki intent | A pinned travel controller script run from the terminal; bounded retrieval waves | Wiki pages written by the controller, not by the model |
+| Travel publication (`agent/travel_route.py`, `gateway/travel_routing.py`) | Explicit trip, itinerary, destination or travel-wiki intent | A pinned travel controller script run from the terminal; bounded retrieval waves; file reads inside the vault only | Wiki pages written by the publisher, not by the model, and only on the turn in which you approve the last preview |
 
 Everything else is an ordinary Hermes conversation.
+
+Approving a travel page: reply `yes` right after the preview, or `publish it` later in the session, with nothing else
+in the message. The approval covers that preview's receipt only. After a gateway restart the approval still works if
+your controller prints the receipt file's own SHA-256 as `receipt_sha256`; otherwise run the research again.
 
 The travel route depends on a pinned external travel-planning skill and controller script, which this recipe does
 not ship. The patches keep it so that the series applies unchanged; treat it as an example of the same pattern.
@@ -33,7 +37,9 @@ through these phases:
 
 1. **Discovery.** The controller injects a route note: the budget, the allowed tools and the evidence the receipt
    will require. The model searches and extracts. `agent/research_tool_policy.py` enforces the allowlist at tool
-   dispatch, outside any observer middleware, so a plugin cannot rewrite or approve a call.
+   dispatch, outside any observer middleware, so a plugin cannot rewrite or approve a call. On all three routes
+   `web_extract` fetches only addresses that a search returned (`agent/research_url_custody.py`), because a URL can
+   carry out anything the model has seen.
 2. **Receipt request.** When the model asks for the receipt, or the controller decides the packet is ready, the
    controller checks viability (below). It then binds `capture_receipt.py` to the current session and runs it.
 3. **Finalization.** For product research with `HERMES_PRODUCT_RESEARCH_QUALITY_FIRST=1`, a separate tools-off

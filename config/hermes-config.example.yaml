@@ -13,3 +13,8 @@ product_research:
     max_retries: 1                       # strict gate only, clamped to 0-2
     max_claims: 12                       # strict gate only, clamped to 1-20
     # api_key: not needed for a loopback adapter (defaults to "local-judge")
+
+# Telegram fetches a preview of the first link in a message. A preview is a request the research routes didn't make,
+# and it shows a page's own title and picture in the chat, so turn previews off.
+telegram:
+  disable_link_previews: true

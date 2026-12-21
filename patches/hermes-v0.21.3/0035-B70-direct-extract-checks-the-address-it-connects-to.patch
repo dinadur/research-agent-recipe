@@ -1,0 +1,95 @@
+From a3adfe6e21b8c51e0e461820b6a753894fff1692 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:26:05 +0000
+Subject: [PATCH 35/37] B70: direct extract checks the address it connects to
+
+The Tavily fallback fetch looked a name up once for the private-address check
+and again to connect, so a name that changed its answer in between reached a
+private address. It now uses the shared client that checks the address it
+dials, on every redirect as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
+---
+ plugins/web/tavily/direct_extract.py       |  9 +++---
+ tests/agent/test_direct_extract_connect.py | 34 ++++++++++++++++++++++
+ 2 files changed, 39 insertions(+), 4 deletions(-)
+ create mode 100644 tests/agent/test_direct_extract_connect.py
+
+diff --git a/plugins/web/tavily/direct_extract.py b/plugins/web/tavily/direct_extract.py
+index 43d41ce..fa8d65c 100644
+--- a/plugins/web/tavily/direct_extract.py
++++ b/plugins/web/tavily/direct_extract.py
+@@ -5,7 +5,7 @@ import re
+ from html.parser import HTMLParser
+ from typing import Any, Dict, List
+ from urllib.parse import unquote, urlsplit
+-from tools.url_safety import is_safe_url, redirect_target_from_response
++from tools.url_safety import create_ssrf_safe_client, is_safe_url, redirect_target_from_response
+ from tools.website_policy import check_website_access
+ logger = logging.getLogger(__name__)
+ 
+@@ -187,8 +187,6 @@ def _is_recency_sensitive_url(url: str) -> bool:
+ def _direct_extract_document(url: str) -> Dict[str, Any]:
+     """Fetch one public text page when Tavily's extract capacity is exhausted."""
+ 
+-    import httpx
+-
+     fetch_url = _github_raw_url(url)
+     for candidate in (url, fetch_url):
+         if not is_safe_url(candidate):
+@@ -220,7 +218,10 @@ def _direct_extract_document(url: str) -> Dict[str, Any]:
+         "Accept-Encoding": "gzip",
+         "User-Agent": "Hermes-Agent/1.0 direct-extract-fallback",
+     }
+-    with httpx.Client(
++    # is_safe_url looks the name up once and the connection looks it up again, so
++    # a name that changes its answer in between passed the check. This client
++    # checks the address it connects to, on every redirect as well.
++    with create_ssrf_safe_client(
+         follow_redirects=True,
+         timeout=30,
+         headers=headers,
+diff --git a/tests/agent/test_direct_extract_connect.py b/tests/agent/test_direct_extract_connect.py
+new file mode 100644
+index 0000000..91495ef
+--- /dev/null
++++ b/tests/agent/test_direct_extract_connect.py
+@@ -0,0 +1,34 @@
++"""Tavily's direct fallback fetch: the address check holds at connect time."""
++
++from __future__ import annotations
++
++import socket
++
++import pytest
++
++
++def test_direct_extract_checks_the_address_it_connects_to(monkeypatch):
++    """A name that turns private after the first lookup must not be dialled."""
++
++    from plugins.web.tavily import direct_extract
++    from tools import url_safety
++
++    server = socket.create_server(("127.0.0.1", 0))
++    server.settimeout(0.2)
++    port = server.getsockname()[1]
++    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setattr(direct_extract, "is_safe_url", lambda url: True)  # the first answer was public
++    monkeypatch.setattr(direct_extract, "check_website_access", lambda url: None)
++    monkeypatch.setattr(url_safety, "_global_allow_private_urls", lambda: False)
++    monkeypatch.setattr(
++        socket, "getaddrinfo",
++        lambda host, p, *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))],
++    )
++    try:
++        with pytest.raises(Exception, match="(?i)private|internal|blocked"):
++            direct_extract._direct_extract_document(f"http://rebind.example:{port}/")
++        with pytest.raises(TimeoutError):
++            server.accept()
++    finally:
++        server.close()
+-- 
+2.43.0
+
