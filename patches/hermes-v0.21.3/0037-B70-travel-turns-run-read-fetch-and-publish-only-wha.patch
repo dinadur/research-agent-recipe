@@ -1,4 +1,4 @@
-From 890dd3030094550c55bb11deebc281869a614129 Mon Sep 17 00:00:00 2001
+From d85f2cc424426feb7797b7a30473967aa54241c5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 37/37] B70: travel turns run, read, fetch and publish only
@@ -31,17 +31,17 @@ Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
  agent/research_loop.py                        |   2 +
  agent/research_session.py                     |   3 +
  agent/research_turn_context.py                |  12 +
- agent/research_url_custody.py                 | 188 ++++++++++++++
+ agent/research_url_custody.py                 | 190 ++++++++++++++
  agent/travel_approval.py                      | 234 ++++++++++++++++++
  agent/travel_terminal_policy.py               |   6 +
  agent/verified_tool_delivery.py               |  24 +-
  .../agent/test_generic_research_open_ended.py |   4 +
  tests/agent/test_generic_research_route.py    |   3 +
- tests/agent/test_research_extract_custody.py  |  88 +++++++
+ tests/agent/test_research_extract_custody.py  |  99 ++++++++
  tests/agent/test_travel_approval.py           | 192 ++++++++++++++
  tests/agent/test_travel_custody.py            | 228 +++++++++++++++++
  tests/agent/test_travel_route.py              |  17 +-
- 16 files changed, 1160 insertions(+), 33 deletions(-)
+ 16 files changed, 1173 insertions(+), 33 deletions(-)
  create mode 100644 agent/research_url_custody.py
  create mode 100644 agent/travel_approval.py
  create mode 100644 tests/agent/test_research_extract_custody.py
@@ -467,10 +467,10 @@ index 2bc1bce..7675b38 100644
          if product_route_requested:
 diff --git a/agent/research_url_custody.py b/agent/research_url_custody.py
 new file mode 100644
-index 0000000..06a9f6b
+index 0000000..6a8f6fa
 --- /dev/null
 +++ b/agent/research_url_custody.py
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,190 @@
 +"""Search-result custody for ``web_extract`` on the controller-owned routes.
 +
 +A fetch carries data out: the path and query of a URL can hold anything the
@@ -641,9 +641,11 @@ index 0000000..06a9f6b
 +        address, seen_turn = entries.get(canonical, ("", ""))
 +        if not canonical or not address or not (session_wide or seen_turn == turn_id):
 +            return message
-+        # The canonical form is what the receipts compare, so a caller that
-+        # already sends it keeps it.
-+        chosen = canonical if url == canonical else address
++        # The canonical form is what the receipts compare, so a caller that already
++        # sends it keeps it. It drops a trailing slash, though, and that can be
++        # another page: then only the recorded address is fetched.
++        same_page = (urlsplit(address).path or "/") == urlsplit(canonical).path
++        chosen = canonical if url == canonical and same_page else address
 +        if chosen not in admitted:
 +            admitted.append(chosen)
 +    args["urls"] = admitted
@@ -1024,10 +1026,10 @@ index 6ae6c24..d06d93d 100644
          agent, "web_extract", {"urls": urls}
 diff --git a/tests/agent/test_research_extract_custody.py b/tests/agent/test_research_extract_custody.py
 new file mode 100644
-index 0000000..111a935
+index 0000000..a07982a
 --- /dev/null
 +++ b/tests/agent/test_research_extract_custody.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,99 @@
 +"""Product and generic routes fetch only what a search of the current turn returned."""
 +
 +from __future__ import annotations
@@ -1101,6 +1103,17 @@ index 0000000..111a935
 +    args = {"urls": urls}
 +    assert before_agent_tool_call(agent, "web_extract", args) is None
 +    assert args["urls"] == [GOOD]
++
++
++@pytest.mark.parametrize("route", ["product", "generic"])
++@pytest.mark.parametrize("recorded", ["https://vendor.example/a/", "https://vendor.example/a"])
++@pytest.mark.parametrize("requested", ["https://vendor.example/a/", "https://vendor.example/a"])
++def test_the_searched_address_is_fetched_with_its_own_trailing_slash(route, recorded, requested):
++    agent = _agent(route)
++    _search(agent, recorded)
++    args = {"urls": [requested]}
++    assert before_agent_tool_call(agent, "web_extract", args) is None
++    assert args["urls"] == [recorded]
 +
 +
 +@pytest.mark.parametrize("route", ["product", "generic"])
