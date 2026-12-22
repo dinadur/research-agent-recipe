@@ -1,0 +1,298 @@
+From 83a6d06ef8a42e4c8a1d3b5146ea10abe6686afc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:06:50 +0000
+Subject: [PATCH] B70: a research child reads only its own files
+
+A contracted parallel-research child could open any file the gateway user can
+read, such as memories/USER.md, once its skeleton was written. It also reads
+pages from the open web and may follow the links on them, so a page could have
+it spell out a short private fact by which links it opened.
+
+read_file now opens only the child's artifact, its validator and the saved copies
+of its own oversized tool results. Cached web pages stay closed, as the note on
+every shortened page already said. The child's instructions name the rule.
+
+Links on fetched pages can still be followed: the source and citation rules
+depend on them, and without private files there is nothing to spell out.
+
+Tests: 4 new in tests/agent/test_research_read_custody.py.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
+---
+ agent/research_contract.py                |  21 ++++
+ agent/research_read_custody.py            |  61 ++++++++++
+ tests/agent/test_research_read_custody.py | 140 ++++++++++++++++++++++
+ 3 files changed, 222 insertions(+)
+ create mode 100644 agent/research_read_custody.py
+ create mode 100644 tests/agent/test_research_read_custody.py
+
+diff --git a/agent/research_contract.py b/agent/research_contract.py
+index 2f83ade..b3c8af9 100644
+--- a/agent/research_contract.py
++++ b/agent/research_contract.py
+@@ -3610,6 +3610,8 @@ def research_contract_prompt(contract: ResearchArtifactContract) -> str:
+         "stops them after 3 consecutive structured unusable outcomes, and "
+         "blocks new retrieval when the final 7 model iterations begin. "
+         "`read_file` and exact-path `write_file` remain available for finalization. "
++        "`read_file` opens only your artifact, its validator, and the file that an "
++        "oversized result of your own said it was saved to. "
+         "After initialization, each successful exact-path write receipt includes "
+         "bounded evidence-validator feedback so you can repair the same file in "
+         "turn. Every cited HTTPS URL must come from this child's successful "
+@@ -4041,6 +4043,8 @@ class ResearchContractController:
+         self._successful_extract_urls: set[str] = set()
+         # https URLs seen inside content this child successfully extracted
+         self._extract_content_urls: set[str] = set()
++        # Names under which this child's own oversized results are saved to disk
++        self.result_file_names: set[str] = set()
+         self._task_started_monotonic: float | None = None
+         self._wall_deadline_monotonic: float | None = None
+         self._last_task_write_sha256: str | None = None
+@@ -4343,6 +4347,20 @@ class ResearchContractController:
+                     )
+                 return None
+ 
++            if tool_name == "read_file":
++                from agent.research_read_custody import research_child_read_reason
++
++                read_reason = research_child_read_reason(self, args)
++                if read_reason is not None:
++                    return ResearchContractDecision(
++                        "research_read_outside_task",
++                        read_reason,
++                        status="rejected",
++                        retryable=True,
++                        executed=False,
++                    )
++                return None
++
+             if not _is_retrieval_tool(tool_name):
+                 return None
+ 
+@@ -6167,6 +6185,9 @@ def observe_agent_tool_result(
+         # Any accounting failure remains fail-closed at synthesis validation.
+         pass
+     if controller is not None:
++        from agent.research_read_custody import record_result_file
++
++        record_result_file(controller, tool_call_id)
+         feedback = controller.after_call(tool_name, args, result, failed=failed)
+         if feedback is not None:
+             return _attach_write_feedback(result, feedback)
+diff --git a/agent/research_read_custody.py b/agent/research_read_custody.py
+new file mode 100644
+index 0000000..4221b02
+--- /dev/null
++++ b/agent/research_read_custody.py
+@@ -0,0 +1,61 @@
++"""Which files a contracted research child may open with ``read_file``.
++
++The child also reads pages from the open web, so a page must not be able to steer
++it to the gateway's own files: what it reads there can leave again through the
++links it follows. It may open its artifact, its validator and the saved copies of
++its own oversized tool results. Pages that ``web_extract`` caches stay closed, as
++the note on every shortened page says.
++"""
++from __future__ import annotations
++
++import os
++import posixpath
++from typing import Any
++
++
++def _visible(path: str) -> str:
++    """Where the active terminal backend sees a host cache path."""
++
++    from tools.credential_files import to_agent_visible_cache_path
++
++    return posixpath.normpath(to_agent_visible_cache_path(path))
++
++
++def record_result_file(controller: Any, tool_call_id: Any) -> None:
++    """Remember the file name an oversized result of this call is saved under."""
++
++    if not isinstance(tool_call_id, str) or not tool_call_id:
++        return
++    from tools.tool_result_storage import _safe_result_filename
++
++    controller.result_file_names.add(_safe_result_filename(tool_call_id))
++
++
++def research_child_read_reason(controller: Any, args: Any) -> str | None:
++    """Return why this read is refused, or ``None`` when it is one of the child's own."""
++
++    contract = controller.contract
++    message = (
++        "read_file opens only this child's artifact "
++        f"({contract.path!r}), its validator, and the file that an oversized result "
++        "of its own said it was saved to. Use the exact path from that result."
++    )
++    value = args.get("path") if hasattr(args, "get") else None
++    if not isinstance(value, str) or "\x00" in value or ".." in value.split("/"):
++        return message
++    path = posixpath.normpath(value)
++    if path in {contract.path, contract.validator_path}:
++        return None
++
++    from tools.tool_result_storage import STORAGE_DIR, get_spillover_dir
++
++    results = str(get_spillover_dir())
++    parent, name = posixpath.split(path)
++    # A sandbox without the cache mount keeps them in its own temp folder.
++    in_results = parent in {results, _visible(results)} or posixpath.basename(
++        parent
++    ) == posixpath.basename(STORAGE_DIR)
++    # The folder holds plain files. A link there would lead somewhere else.
++    if in_results and name in controller.result_file_names and not os.path.islink(path):
++        return None
++    return message
+diff --git a/tests/agent/test_research_read_custody.py b/tests/agent/test_research_read_custody.py
+new file mode 100644
+index 0000000..19b3c04
+--- /dev/null
++++ b/tests/agent/test_research_read_custody.py
+@@ -0,0 +1,140 @@
++"""A contracted research child reads its own files and nothing else."""
++
++import hashlib
++import json
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from agent.research_contract import (
++    ResearchArtifactContract,
++    ResearchContractController,
++    before_agent_tool_call,
++    observe_agent_tool_result,
++)
++from tools import file_state
++from tools.tool_result_storage import maybe_persist_tool_result, extract_persisted_path
++
++_SKELETON = (
++    "---\nentity: Alpha\nretrieval_date: 2026-12-22\nstatus: incomplete\n---\n"
++    "- price: unverified\n"
++)
++
++
++@pytest.fixture
++def child(tmp_path, monkeypatch):
++    home = tmp_path / "home"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.delenv("TERMINAL_ENV", raising=False)
++    validator = tmp_path / "validate.py"
++    validator.write_text("raise SystemExit(0)\n", encoding="utf-8")
++    raw = validator.read_bytes()
++    controller = ResearchContractController(
++        ResearchArtifactContract(
++            path=str((tmp_path / "leg.md").resolve()),
++            fields=("price",),
++            validator_path=str(validator),
++            validator_bytes=raw,
++            validator_sha256=hashlib.sha256(raw).hexdigest(),
++            initial_exists=False,
++            initial_sha256=None,
++        )
++    )
++    agent = SimpleNamespace(
++        _current_turn_id="turn",
++        session_id="session",
++        platform="subagent",
++        _delegate_depth=1,
++        _research_contract_controller=controller,
++        iteration_budget=SimpleNamespace(remaining=60),
++    )
++    file_state.get_registry().clear()
++    controller.bind_task("read-custody")
++    path = controller.contract.path
++    args = {"path": path, "content": _SKELETON}
++    assert before_agent_tool_call(agent, "write_file", args) is None
++    Path(path).write_text(_SKELETON, encoding="utf-8")
++    file_state.note_write("read-custody", path)
++    receipt = json.dumps(
++        {
++            "success": True,
++            "resolved_path": path,
++            "files_modified": [path],
++            "bytes_written": len(_SKELETON.encode()),
++        }
++    )
++    observe_agent_tool_result(
++        agent, "write_file", args, receipt, failed=False, tool_call_id="call_write"
++    )
++    assert controller.skeleton_written
++    return SimpleNamespace(agent=agent, controller=controller, home=home, tmp=tmp_path)
++
++
++def _refused(child, path):
++    decision = before_agent_tool_call(child.agent, "read_file", {"path": path})
++    if decision is None:
++        return False
++    assert decision.code == "research_read_outside_task"
++    assert decision.retryable is True and decision.executed is False
++    return True
++
++
++def test_private_files_are_refused(child):
++    memory = child.home / "memories" / "USER.md"
++    memory.parent.mkdir()
++    memory.write_text("private\n", encoding="utf-8")
++    results = child.home / "cache" / "spillover"
++    results.mkdir(parents=True)
++    link = results / "call_write.txt"  # the name of this child's own first result
++    link.symlink_to(memory)
++    for path in (
++        str(memory),
++        "/etc/passwd",
++        "~/.ssh/config",
++        "leg.md",
++        "",
++        str(child.tmp),
++        str(results),
++        str(link),
++        f"{results}/../../memories/USER.md",
++        str(child.home / "cache" / "web" / "page-0123456789.md"),
++        None,
++    ):
++        assert _refused(child, path), path
++
++
++def test_own_artifact_and_validator_stay_readable(child):
++    contract = child.controller.contract
++    assert not _refused(child, contract.path)
++    assert not _refused(child, contract.validator_path)
++
++
++def test_only_the_childs_own_oversized_results_are_readable(child):
++    own = extract_persisted_path(
++        maybe_persist_tool_result("x\n" * 90_000, "web_extract", "call/own 1", threshold=1000)
++    )
++    other = extract_persisted_path(
++        maybe_persist_tool_result("y\n" * 90_000, "terminal", "call_other", threshold=1000)
++    )
++    assert _refused(child, own)
++    search = {"query": "alpha price"}
++    assert before_agent_tool_call(child.agent, "web_search", search) is None
++    observe_agent_tool_result(
++        child.agent,
++        "web_search",
++        search,
++        json.dumps({"success": True, "data": {"web": []}}),
++        failed=False,
++        tool_call_id="call/own 1",
++    )
++    assert not _refused(child, own)
++    assert _refused(child, other)
++
++
++def test_container_paths_follow_the_same_rule(child, monkeypatch):
++    monkeypatch.setenv("TERMINAL_ENV", "docker")
++    assert _refused(child, "/root/.hermes/cache/spillover/call_other.txt")
++    assert _refused(child, "/root/.hermes/memories/USER.md")
++    assert not _refused(child, "/root/.hermes/cache/spillover/call_write.txt")
+-- 
+2.43.0
+

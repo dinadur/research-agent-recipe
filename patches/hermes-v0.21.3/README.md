@@ -35,7 +35,9 @@ Results on the published series:
   verified_tool, research_harness, research_loop, quality_first, groundedness or repair_fetch (15 files) plus the routing corpus, session-switch, publisher and busy-queue tests: 626 passed,
   1 skipped, with a pinned controller copy present;
 - after 0034-0037, the travel, research, product, generic, link, quality-first, verified-delivery and B70 test files
-  plus the Tavily and URL-safety tests: 849 passed, 8 skipped, 1 failed (the pin test below).
+  plus the Tavily and URL-safety tests: 849 passed, 8 skipped, 1 failed (the pin test below);
+- after 0038, the research contract, read and extract custody, file tools and completion custody tests: 226 passed,
+  7 skipped.
 
 The one failure, `test_research_harness_travel_runner.py::test_installed_controller_matches_accepted_pin`, needs a
 pinned copy of an external travel-planning skill (`B70_MIGRATION_TRAVEL_PIN`), which is not part of this recipe.
@@ -81,6 +83,7 @@ pinned copy of an external travel-planning skill (`B70_MIGRATION_TRAVEL_PIN`), w
 | 0035 | Direct extract checks the address it connects to | The Tavily fallback fetch uses the client that checks the address it dials, on every redirect as well. It used to look the name up twice, so a name that changed its answer in between reached a private address |
 | 0036 | Answers link only to their receipt, whatever the scheme | The link checks saw `https://` only. Every scheme, Markdown target and `user@host` form now counts: the product route unlinks what is outside the receipt, the generic route withholds. A plain domain stays clickable only if it is a source's host on its own or a source's address; other domains, IP addresses, mail addresses, `@names` and `/commands` are shown as code, which chat clients do not link. In code, only web addresses outside this machine and private networks count. When Telegram refuses the formatting, the gateway resends plain text; it now marks the code in it, so Telegram doesn't link the domains there |
 | 0037 | Travel turns run, read, fetch and publish only what was checked | The travel gate binds the words it checked, each quoted, so bash can't expand braces, globs or `~` into another program. `read_file` and `search_files` work only inside the vault. `web_extract` fetches only URLs a search returned, enforced at the gate on the travel, product and generic routes. The travel publisher needs the operator's approval of the last delivered preview, for that receipt with unchanged bytes. In a chat, delivered means that the gateway's delivery ledger shows the platform accepted it; otherwise the approval publishes nothing and the preview is shown again |
+| 0038 | A research child reads only its own files | A contracted parallel-research child could open any file the gateway user can read while it also read web pages and followed their links, so a page could have it spell out a short private fact link by link. `read_file` now opens only its artifact, its validator and the saved copies of its own oversized results. Followed links stay allowed, because the source rules need them |
 
 Each patch's commit message has the evidence behind the change (failing turns, replay counts, test counts).
 

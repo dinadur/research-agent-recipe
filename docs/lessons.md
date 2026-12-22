@@ -216,3 +216,6 @@ through the chat front end, not by unit tests.
     point before dispatch, on the argument in every shape the tool accepts, and refuse what doesn't parse.
 50. **A link is whatever the chat client makes clickable** (0036). The citation checks looked for `https://`. Telegram
     also links `http://`, `tg://` and plain `example.com/login`. Test link rules with what the client opens.
+51. **Pinning the writes is half a sandbox** (0038). A research child could write one file and read all of them. With
+    links it may follow on pages someone else wrote, reading is enough to leak: each choice of link says something.
+    An agent that reads the open web gets a list of files it may read, not only of files it may write.
