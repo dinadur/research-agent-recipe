@@ -1,0 +1,1060 @@
+From f0b11f5b26ceb924b2bb81ecd0077214390d0098 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:26:05 +0000
+Subject: [PATCH 36/37] B70: answers link only to their receipt, whatever the
+ scheme
+
+The link checks matched https:// only. An http:// or tg:// address, a Markdown
+link to evil.example/login, or plain evil.com/login text passed them, and
+Telegram makes all of these clickable. agent/link_custody.py finds every
+explicit link. The product route unlinks those outside the receipt; the generic
+route withholds, as it already did for https. A plain domain stays clickable
+only if it is a source's host on its own or a source's address. Other
+domains, IP and mail addresses, @names and /commands are shown as code, which
+chat clients do not link.
+
+Code has to stay code for that to hold. When Telegram refuses MarkdownV2, the
+gateway and the one-shot sender resend plain text, where Telegram links domains
+again. They now mark the code in it with message entities, which need no parsing.
+
+A URL with a broken port no longer raises in the URL comparison.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
+---
+ agent/generic_research_route.py               |   9 +-
+ agent/link_custody.py                         | 287 ++++++++++++++++++
+ agent/product_route.py                        |  30 +-
+ agent/quality_first_route.py                  |  43 ++-
+ plugins/platforms/telegram/adapter.py         |  72 +++--
+ tests/agent/test_link_custody.py              | 150 +++++++++
+ .../test_telegram_lazy_install_typehandler.py |   4 +-
+ .../test_telegram_plain_fallback_code.py      | 125 ++++++++
+ tools/send_message_senders.py                 |  20 +-
+ 9 files changed, 687 insertions(+), 53 deletions(-)
+ create mode 100644 agent/link_custody.py
+ create mode 100644 tests/agent/test_link_custody.py
+ create mode 100644 tests/gateway/test_telegram_plain_fallback_code.py
+
+diff --git a/agent/generic_research_route.py b/agent/generic_research_route.py
+index e47ba02..3aa30e8 100644
+--- a/agent/generic_research_route.py
++++ b/agent/generic_research_route.py
+@@ -10,6 +10,7 @@ from dataclasses import dataclass
+ from typing import Any, Mapping
+ from urllib.parse import urlsplit, urlunsplit
+ 
++from agent.link_custody import outside_links, quiet_bare_domains
+ from agent.verified_tool_delivery import (
+     GENERIC_RESEARCH_RECEIPT_COMMANDS,
+     bound_generic_research_receipt_command,
+@@ -245,6 +246,7 @@ def _canonical_url(value: Any) -> str:
+         return ""
+     try:
+         parts = urlsplit(value)
++        port = parts.port
+     except ValueError:
+         return ""
+     if (
+@@ -255,7 +257,6 @@ def _canonical_url(value: Any) -> str:
+     ):
+         return ""
+     host = (parts.hostname or "").casefold()
+-    port = parts.port
+     netloc = host if port in {None, 443} else f"{host}:{port}"
+     path = parts.path or "/"
+     if path != "/":
+@@ -1527,7 +1528,7 @@ def validate_generic_research_response(
+     }
+     if len(cited) < 2:
+         return False, GENERIC_RESEARCH_WITHHELD_RESPONSE, "citations_missing"
+-    if not cited.issubset(allowlist):
++    if not cited.issubset(allowlist) or outside_links(text, allowlist, _canonical_url):
+         return False, GENERIC_RESEARCH_WITHHELD_RESPONSE, "citation_outside_receipt"
+     reconciliation_reason = _generic_research_reconciliation_reason(agent, text)
+     repaired = text
+@@ -1541,10 +1542,10 @@ def validate_generic_research_response(
+         repair_label = "verified_citation_mapping_repaired"
+         reconciliation_reason = _generic_research_reconciliation_reason(agent, repaired)
+     if reconciliation_reason is None and repaired != text:
+-        return True, repaired, repair_label
++        return True, quiet_bare_domains(repaired, allowlist), repair_label
+     if reconciliation_reason is not None:
+         return False, GENERIC_RESEARCH_WITHHELD_RESPONSE, reconciliation_reason
+-    return True, text, "verified"
++    return True, quiet_bare_domains(text, allowlist), "verified"
+ 
+ 
+ def generic_research_finalization_nudge(reason: str, agent: Any) -> str:
+diff --git a/agent/link_custody.py b/agent/link_custody.py
+new file mode 100644
+index 0000000..8a01db9
+--- /dev/null
++++ b/agent/link_custody.py
+@@ -0,0 +1,287 @@
++"""Links a chat client would make clickable in a research answer.
++
++An answer may link only to its receipt or frozen evidence. A client opens far
++more than ``https://`` addresses, though: other schemes, Markdown targets of any
++kind, plain ``example.com/login`` text, ``@names`` and ``/commands``. This module
++finds all of them.
++
++Explicit links (a Markdown target or ``scheme://``) are left for the caller to
++strip or refuse. The rest is only text, so it is kept and set as code, which
++clients do not turn into links.
++
++Code is read the way the Telegram gateway pairs backticks. Inside it, call syntax
++and addresses such as ``postgres://db/app`` open nothing and are left alone, and so
++do plain domains: the gateway marks code as code even when Telegram refuses the
++rest of the formatting. Full web addresses still count there, since a reader may
++copy one, or read the answer in a client that ignores the formatting.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Callable, Collection
++from dataclasses import dataclass
++import ipaddress
++import re
++from urllib.parse import urlsplit
++
++_MARKDOWN_LINK_RE = re.compile(
++    r"!?\[(?P<label>(?:[^\[\]]|\[[^\[\]]*\])*)\]"
++    r"\(\s*(?P<target><[^<>\n]*>|[^\s()<>]*(?:\([^\s()<>]*\)[^\s()<>]*)*)"
++    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)"
++)
++_AUTOLINK_RE = re.compile(r"<(?P<target>[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>")
++_SCHEME_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>]+")
++# Where an address ends inside Markdown or prose.
++_URL_END_RE = re.compile(r"[\[\]()'\"`|*]")
++_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
++_INLINE_CODE_RE = re.compile(r"`[^`]+`")
++# What clients link in plain text, without Markdown.
++_LINKED_URL_RE = re.compile(r"(?:https?|ftp|tg|ton)://\S+", re.IGNORECASE)
++_BARE_DOMAIN_RE = re.compile(
++    r"(?<![^\W_])(?<![.-])(?:[\w.~-]{0,64}/){0,8}(?P<user>[\w.+-]{1,64}@)?"
++    r"(?P<host>(?:[^\W_](?:[\w-]{0,61}[^\W_])?\.)+(?P<tld>xn--[a-z0-9-]+|[^\W\d_]{2,24})"
++    r"|\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d))"
++    r"(?!_*[^\W_]|[@-])(?P<rest>(?::\d{1,5})?(?:[/?#][^\s<>()\[\]'\"`|*]*)?)",
++    re.IGNORECASE,
++)
++# Telegram also opens ``@name``, and sends ``/command`` to the bot as the operator.
++_HANDLE_RE = re.compile(r"(?<![^\W_])(?<![@/<>.`])(?:@\w{2,64}(?:[./-]\w+)*|/[A-Za-z]\w{0,63}(?![\w/<>-])(?!\.\w))")
++_COUNTRY_TLDS = frozenset(
++    "ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs bt bw by bz "
++    "ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg er es et eu fi fj fk fm "
++    "fo fr ga gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it "
++    "je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mg mh mk ml mm mn "
++    "mo mp mq mr ms mt mu mv mw mx my mz na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps "
++    "pt pw py qa re ro rs ru rw sa sb sc sd se sg sh si sk sl sm sn so sr ss st su sv sx sy sz tc td tf tg th tj "
++    "tk tl tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw".split()
++)
++# Endings of file and product names that are not top-level domains, so nothing links them.
++_FILE_ENDINGS = frozenset(
++    "bat bmp cfg conf cpp css csv dll doc docx env exe gif go gz htm html ini ipynb iso jar jpeg jpg js json "
++    "jsonl jsx kt lock log mjs mkv odt pdf php png ppt pptx rtf sql svg swift tar tmp toml ts tsx txt wav webp xls "
++    "xlsx xml yaml yml".split()
++)
++
++
++@dataclass(frozen=True)
++class ExplicitLink:
++    start: int
++    end: int
++    target: str
++    label: str | None  # None for an address that stands on its own
++
++
++def _address_candidates(run: str) -> tuple[str, ...]:
++    """The address in a run of text, with and without the punctuation after it."""
++
++    whole = run.rstrip(".,;:!?*_`")
++    cut = _URL_END_RE.split(run, maxsplit=1)[0].rstrip(".,;:!?*_`")
++    return (whole, cut) if cut != whole else (whole,)
++
++
++def _hides_host(address: str) -> bool:
++    """``https://good.example@evil.example`` and backslash forms read as one host and open another."""
++
++    authority = re.split(r"[/?#]", address.partition("://")[2], maxsplit=1)[0]
++    return "@" in authority or "\\" in authority
++
++
++def _code_spans(text: str) -> list[tuple[int, int]]:
++    """Code as the gateway reads it: fences first, then backtick pairs in what is left."""
++
++    spans = [match.span() for match in _FENCE_RE.finditer(text)]
++    masked = _FENCE_RE.sub(lambda match: "\0" * len(match.group(0)), text)
++    return spans + [match.span() for match in _INLINE_CODE_RE.finditer(masked)]
++
++
++def _is_local(address: str) -> bool:
++    """Whether a web address names this machine or a private network."""
++
++    if address.partition("://")[0].casefold() not in {"http", "https", "ftp"}:
++        return False
++    try:
++        host = (urlsplit(address).hostname or "").rstrip(".")
++    except ValueError:
++        return False
++    try:
++        ip = ipaddress.ip_address(host)
++    except ValueError:
++        # One name without a dot is a machine or container, unless it is a country's own domain.
++        return host.endswith((".localhost", ".local")) or (
++            re.fullmatch(r"[a-z][a-z0-9_-]*", host) is not None and host not in _COUNTRY_TLDS
++        )
++    return ip.is_private or ip.is_loopback
++
++
++def _opens_from_code(address: str) -> bool:
++    """Whether an address set as code is still one a reader could open."""
++
++    return any(
++        _hides_host(match.group(0)) or not _is_local(_address_candidates(match.group(0))[-1])
++        for match in _LINKED_URL_RE.finditer(address)
++    )
++
++
++def _scheme_urls(text: str) -> list[tuple[int, str]]:
++    """Each ``scheme://`` run and its start, with any address that follows another's end."""
++
++    found: list[tuple[int, str]] = []
++    position = 0
++    while match := _SCHEME_URL_RE.search(text, position):
++        run = match.group(0)
++        found.append((match.start(), run))
++        position = match.start() + max(len(_address_candidates(run)[-1]), run.index("://") + 3)
++    return found
++
++
++def explicit_links(text: str) -> list[ExplicitLink]:
++    """Every Markdown target and ``scheme:`` address a client may open, in reading order."""
++
++    links: list[ExplicitLink] = []
++    taken: list[tuple[int, int]] = []
++    code = _code_spans(text)
++
++    def in_code(start: int) -> bool:
++        return any(first <= start < last for first, last in code)
++
++    def free(start: int, end: int) -> bool:
++        return all(end <= first or start >= last for first, last in taken)
++
++    for match in _MARKDOWN_LINK_RE.finditer(text):
++        target = match.group("target").strip("<>").strip()
++        # An anchor, or a word that is no address, opens nothing.
++        if target.startswith("#") or not ("." in target or ":" in target or target.startswith("/")):
++            continue
++        if in_code(match.start()):
++            continue  # not a link here; an address inside it is found below
++        links.append(ExplicitLink(match.start(), match.end(), target, match.group("label")))
++        taken.append(match.span())
++        # The label is shown text and can hold an address of its own.
++        label_start = match.start("label")
++        for start, run in _scheme_urls(match.group("label")):
++            links.append(ExplicitLink(label_start + start, label_start + start + len(run), run, None))
++    for match in _AUTOLINK_RE.finditer(text):
++        if len(_scheme_urls(match.group("target"))) > 1:
++            continue  # several addresses run together; each is found below
++        if free(*match.span()) and not in_code(match.start()):
++            links.append(ExplicitLink(match.start(), match.end(), match.group("target"), None))
++            taken.append(match.span())
++    for start, run in _scheme_urls(text):
++        if free(start, start + 1) and (not in_code(start) or _opens_from_code(run)):
++            links.append(ExplicitLink(start, start + len(run), run, None))
++    return sorted(links, key=lambda link: link.start)
++
++
++def _allowed_address(link: ExplicitLink, allowed: Collection[str], canonical: Callable[[str], str]) -> str:
++    """The admitted address inside a link, or ""."""
++
++    if _hides_host(link.target):
++        return ""
++    candidates = (link.target,) if link.label is not None else _address_candidates(link.target)
++    return next((value for value in candidates if canonical(value) and canonical(value) in allowed), "")
++
++
++def outside_links(text: str, allowed: Collection[str], canonical: Callable[[str], str]) -> list[str]:
++    """Targets of explicit links that do not resolve to an admitted URL."""
++
++    return [link.target for link in explicit_links(text) if not _allowed_address(link, allowed, canonical)]
++
++
++def strip_outside_links(
++    text: str, allowed: Collection[str], canonical: Callable[[str], str]
++) -> tuple[str, list[str]]:
++    """Unlink outside links: a Markdown link keeps its label, a lone address goes."""
++
++    removed: list[str] = []
++    # Removing one link can leave text that reads as another, so repeat.
++    for _ in range(5):
++        # Innermost and last first, so earlier offsets stay valid.
++        outside = [
++            link for link in explicit_links(text) if not _allowed_address(link, allowed, canonical)
++        ]
++        if not outside:
++            break
++        floor = len(text)
++        found: list[str] = []
++        for link in sorted(outside, key=lambda item: item.start, reverse=True):
++            if link.label is None and "://" in link.target and not _hides_host(link.target):
++                address = _address_candidates(link.target)[-1]
++                end = link.start + len(address)
++            else:
++                address = link.target
++                end = link.end
++            if end > floor:
++                continue  # encloses one just removed; the next pass takes it
++            text = text[: link.start] + (link.label or "") + text[end:]
++            found.append(address)
++            floor = link.start
++        removed.extend(reversed(found))
++    return text, removed
++
++
++def _is_domain(match: re.Match[str]) -> bool:
++    """Whether a client could link this. Lists of top-level domains go stale, so only file names are exempt."""
++
++    before = match.group(0)[: match.start("host") - match.start()]
++    return bool(
++        "." in before  # evil.example/page.html
++        or match.group("user")
++        or match.group("rest").startswith("/")
++        or (match.group("tld") or "").casefold() not in _FILE_ENDINGS
++    )
++
++
++def quiet_bare_domains(text: str, allowed: Collection[str]) -> str:
++    """Set plain domains and mail addresses as code unless they are an admitted URL or just its host.
++
++    A port, a path or a mailbox on that host is not something the evidence admitted.
++    ``@names`` and ``/commands`` are never evidence.
++    """
++
++    sources = [url for url in allowed if "@" not in urlsplit(url).netloc]
++    hosts = {urlsplit(url).netloc.casefold() for url in sources}
++    addresses = {url.partition("://")[2].rstrip("/") for url in sources}
++
++    def admitted(found: str) -> bool:
++        named = found.rstrip(".,;:!?_").rstrip("/")
++        return named.casefold() in hosts or named in addresses
++
++    text = _quiet(text, _BARE_DOMAIN_RE, lambda match: _is_domain(match) and not admitted(match.group(0)))
++    return _quiet(text, _HANDLE_RE, lambda match: True)
++
++
++def _quiet(text: str, pattern: re.Pattern[str], wanted: Callable[[re.Match[str]], bool]) -> str:
++    """Set the wanted matches as code, outside existing code and explicit links."""
++
++    code = _code_spans(text)
++    skip = code + [
++        (link.start, link.end if link.label is not None else link.start + len(_address_candidates(link.target)[-1]))
++        for link in explicit_links(text)
++    ]
++
++    def quiet(match: re.Match[str]) -> str:
++        shown = match.group(0).rstrip(".,;:!?_")
++        if any(start < match.end() and match.start() < end for start, end in skip) or not wanted(match):
++            return match.group(0)
++        rest = match.group(0)[len(shown):]
++        # Touching other code, the added backticks would pair with its own.
++        before = " " if paired[: match.start()].endswith("`") else ""
++        after = " " if not rest and paired.startswith("`", match.end()) else ""
++        return f"{before}`{shown}`{after}{rest}"
++
++    # A stray backtick would pair with the first one added and turn the code inside out.
++    paired = "".join(
++        "'" if char == "`" and not any(start <= index < end for start, end in code) else char
++        for index, char in enumerate(text)
++    ) if text.count("`") else text
++    quieted = pattern.sub(quiet, paired)
++    return text if quieted == paired else quieted
++
++
++__all__ = [
++    "ExplicitLink",
++    "explicit_links",
++    "outside_links",
++    "quiet_bare_domains",
++    "strip_outside_links",
++]
+diff --git a/agent/product_route.py b/agent/product_route.py
+index ee1c579..1200e0e 100644
+--- a/agent/product_route.py
++++ b/agent/product_route.py
+@@ -9,6 +9,7 @@ import re
+ from typing import Any, Mapping
+ from urllib.parse import urlsplit, urlunsplit
+ 
++from agent.link_custody import quiet_bare_domains, strip_outside_links
+ from agent.verified_tool_delivery import (
+     GENERIC_RESEARCH_RECEIPT_COMMANDS,
+     PRODUCT_RESEARCH_PUBLISH_COMMAND,
+@@ -4103,7 +4104,10 @@ def product_research_terminal_reason(
+ def _canonical_url(value: str) -> str:
+     # Inline-code wrapping is common in model-authored Markdown. A closing
+     # backtick is presentation punctuation, never part of a receipt URL.
+-    parts = urlsplit(value.strip().rstrip("`.,;:!?"))
++    try:
++        parts = urlsplit(value.strip().rstrip("`.,;:!?"))
++    except ValueError:
++        return ""
+     path = parts.path.rstrip("/") or "/"
+     return urlunsplit((
+         parts.scheme.lower(),
+@@ -6098,6 +6102,30 @@ def validate_product_research_text(
+ 
+ def validate_product_research_response(
+     agent: Any, response: Any
++) -> tuple[bool, str, str]:
++    """Validate the answer, then unlink anything outside the receipt."""
++
++    passed, text, reason = _validate_product_research_response(agent, response)
++    if not passed or not product_research_route_active(agent):
++        return passed, text, reason
++    allowlist = {
++        _canonical_url(url)
++        for url in getattr(agent, "_product_research_receipt_sources", ())
++        if _canonical_url(url)
++    }
++    text, removed = strip_outside_links(text, allowlist, _canonical_url)
++    if removed:
++        logger.info(
++            "Product research unlinked %d link(s) outside the receipt: %s session=%s",
++            len(removed),
++            " | ".join(removed[:5]),
++            getattr(agent, "session_id", None) or "none",
++        )
++    return passed, quiet_bare_domains(text, allowlist), reason
++
++
++def _validate_product_research_response(
++    agent: Any, response: Any
+ ) -> tuple[bool, str, str]:
+     """Bind final citations to the exact successful current-turn receipt."""
+ 
+diff --git a/agent/quality_first_route.py b/agent/quality_first_route.py
+index e4004b8..dbe80d2 100644
+--- a/agent/quality_first_route.py
++++ b/agent/quality_first_route.py
+@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
+ from typing import Any
+ from urllib.parse import urlsplit, urlunsplit
+ 
++from agent.link_custody import outside_links, quiet_bare_domains, strip_outside_links
++
+ 
+ QUALITY_FIRST_MAX_TOKENS = 16_384
+ QUALITY_FIRST_REASONING_BUDGET = 8_192
+@@ -35,7 +37,10 @@ _GENERIC_TARGET_PREFIX_RE = re.compile(r"^(?:the\s+|current\s+|exact\s+)+", re.I
+ def canonical_url(value: str) -> str:
+     """Remove fragments while preserving query identity and exact HTTPS bytes."""
+ 
+-    parsed = urlsplit(str(value or "").strip().rstrip(".,;:`"))
++    try:
++        parsed = urlsplit(str(value or "").strip().rstrip(".,;:`"))
++    except ValueError:
++        return ""
+     if parsed.scheme.casefold() != "https" or not parsed.netloc:
+         return ""
+     return urlunsplit(("https", parsed.netloc.casefold(), parsed.path, parsed.query, ""))
+@@ -318,36 +323,19 @@ def _target_coverage_tokens(target: str) -> list[str]:
+ 
+ 
+ def strip_outside_citations(text: str, allowed_urls: Sequence[str]) -> tuple[str, list[str]]:
+-    """Unlink citations to URLs outside the frozen evidence.
++    """Unlink everything clickable that is outside the frozen evidence.
+ 
+-    ``[label](https://outside)`` keeps its label; a bare outside URL is removed
+-    (with the parentheses around it).  Every citation left points at frozen
+-    evidence, which is what the outside-citation check exists to guarantee.
++    ``[label](outside)`` keeps its label; a bare outside URL is removed (with the
++    parentheses around it), whatever its scheme.  A plain ``example.com/page`` is
++    kept as code, which chat clients do not link.  Every link left points at
++    frozen evidence, which is what the outside-citation check exists to guarantee.
+     """
+ 
+     allowlist = {canonical_url(url) for url in allowed_urls if canonical_url(url)}
+-    removed: list[str] = []
+-
+-    def unlink(match: re.Match) -> str:
+-        url = match.group(2)
+-        if canonical_url(url) in allowlist:
+-            return match.group(0)
+-        removed.append(url)
+-        return match.group(1)
+-
+-    out = re.sub(r"\[([^\]]+)\]\((https://[^)\s]+)\)", unlink, str(text or ""))
+-
+-    def drop(match: re.Match) -> str:
+-        url = match.group(0)
+-        if canonical_url(url) in allowlist:
+-            return url
+-        removed.append(url)
+-        return ""
+-
+-    out = _URL_RE.sub(drop, out)
++    out, removed = strip_outside_links(str(text or ""), allowlist, canonical_url)
+     out = re.sub(r"\(\s*[,;]?\s*\)", "", out)
+     out = re.sub(r"[ \t]+([.,;:])", r"\1", out)
+-    return out, removed
++    return quiet_bare_domains(out, allowlist), removed
+ 
+ 
+ def response_diagnostics(
+@@ -365,7 +353,10 @@ def response_diagnostics(
+     cited = [canonical_url(url) for url in _MARKDOWN_URL_RE.findall(text)] + [
+         url for url in all_https if url in allowlist
+     ]
+-    outside = sorted({url for url in all_https if url and url not in allowlist})
++    outside = sorted(
++        {url for url in all_https if url and url not in allowlist}
++        | set(outside_links(text, allowlist, canonical_url))
++    )
+     target_missing = [
+         target
+         for target in extract_targets(prompt)
+diff --git a/plugins/platforms/telegram/adapter.py b/plugins/platforms/telegram/adapter.py
+index d81cd69..d2de62d 100644
+--- a/plugins/platforms/telegram/adapter.py
++++ b/plugins/platforms/telegram/adapter.py
+@@ -108,6 +108,7 @@ try:
+         from telegram import LinkPreviewOptions
+     except ImportError:
+         LinkPreviewOptions = None
++    from telegram import MessageEntity
+     from telegram.ext import (
+         Application, CommandHandler, CallbackQueryHandler, InlineQueryHandler, MessageHandler as TelegramMessageHandler,
+         ContextTypes, TypeHandler, filters)
+@@ -118,7 +119,7 @@ except ImportError:
+     TELEGRAM_AVAILABLE = False
+     Update = Bot = Message = InlineKeyboardButton = InlineKeyboardMarkup = Application = Any
+     CommandHandler = CallbackQueryHandler = InlineQueryHandler = TypeHandler = TelegramMessageHandler = HTTPXRequest = Any
+-    LinkPreviewOptions = filters = ParseMode = ChatType = None
++    LinkPreviewOptions = MessageEntity = filters = ParseMode = ChatType = None
+ 
+     # Mock so ContextTypes.DEFAULT_TYPE annotations don't crash class definition without the lib.
+     class _MockContextTypes:
+@@ -219,7 +220,7 @@ def telegram_deps_present() -> bool:
+ def check_telegram_requirements() -> bool:
+     """Lazy-install python-telegram-bot if missing, then re-import and rebind the module aliases."""
+     global TELEGRAM_AVAILABLE, Update, Bot, Message, InlineKeyboardButton
+-    global InlineKeyboardMarkup, LinkPreviewOptions, Application
++    global InlineKeyboardMarkup, LinkPreviewOptions, MessageEntity, Application
+     global CommandHandler, CallbackQueryHandler, InlineQueryHandler, TelegramMessageHandler
+     global ContextTypes, filters, ParseMode, ChatType, HTTPXRequest, TypeHandler
+     if TELEGRAM_AVAILABLE:
+@@ -236,6 +237,7 @@ def check_telegram_requirements() -> bool:
+         Update, Bot, Message, InlineKeyboardButton, InlineKeyboardMarkup = (
+             getattr(_tg, n) for n in ("Update", "Bot", "Message", "InlineKeyboardButton", "InlineKeyboardMarkup"))
+         LinkPreviewOptions = getattr(_tg, "LinkPreviewOptions", None)
++        MessageEntity = _tg.MessageEntity
+         Application, CommandHandler, CallbackQueryHandler, InlineQueryHandler, TelegramMessageHandler = (
+             getattr(_ext, n) for n in ("Application", "CommandHandler", "CallbackQueryHandler", "InlineQueryHandler", "MessageHandler"))
+         ContextTypes, filters, TypeHandler = _ext.ContextTypes, _ext.filters, _ext.TypeHandler
+@@ -256,15 +258,46 @@ def _escape_mdv2(text: str) -> str:
+     return _MDV2_ESCAPE_RE.sub(r'\\\1', text)
+ 
+ 
++# An escaped character, or code; an escaped backtick opens no code.
++_MDV2_CODE_RE = re.compile(r'\\.|(```(?:\\.|[^\\])*?```|`(?:\\.|[^`\\])+`)', re.DOTALL)
++_MDV2_UNESCAPE_RE = re.compile(r'\\([_*\[\]()~`>#\+\-=|{}.!\\])')
++
++
+ def _strip_mdv2(text: str) -> str:
+-    """Strip MarkdownV2 escapes and formatting markers for the plain-text fallback."""
+-    cleaned = re.sub(r'\\([_*\[\]()~`>#\+\-=|{}.!\\])', r'\1', text)  # escape backslashes
++    """Strip MarkdownV2 escapes and formatting markers for the plain-text fallback; code keeps its own characters."""
++    code: list[str] = []
++
++    def _stash(m):
++        if m.group(1) is None:
++            return m.group(0)
++        code.append(_MDV2_UNESCAPE_RE.sub(r'\1', m.group(1)))
++        return f"\x00{len(code) - 1}\x00"
++
++    cleaned = _MDV2_UNESCAPE_RE.sub(r'\1', _MDV2_CODE_RE.sub(_stash, text.replace("\x00", "")))
+     cleaned = re.sub(r'\*\*([^*]+)\*\*', r'\1', cleaned)  # **bold** BEFORE MarkdownV2 *bold*
+     cleaned = re.sub(r'\*([^*]+)\*', r'\1', cleaned)
+     cleaned = re.sub(r'(?<!\w)_([^_]+)_(?!\w)', r'\1', cleaned)  # italic; word-bounded so snake_case survives
+     cleaned = re.sub(r'~([^~]+)~', r'\1', cleaned)  # strikethrough
+     cleaned = re.sub(r'\|\|([^|]+)\|\|', r'\1', cleaned)  # spoiler
+-    return cleaned
++    return re.sub(r'\x00(\d+)\x00', lambda m: code[int(m.group(1))], cleaned) if code else cleaned
++
++
++_CODE_SPAN_RE = re.compile(r'```[\s\S]*?```|`[^`]+`')
++
++
++def _code_entities(text: str) -> list:
++    """Mark the code in plain text, so Telegram does not link the domains and addresses inside it.
++
++    Entities need no parsing, so they hold where MarkdownV2 was rejected. Offsets are UTF-16 units."""
++    return [
++        MessageEntity(type="code", offset=utf16_len(text[:match.start()]), length=utf16_len(match.group(0)))
++        for match in _CODE_SPAN_RE.finditer(text or "")]
++
++
++def _plain_text_kwargs(text: str) -> Dict[str, Any]:
++    """``text`` for a send without a parse mode, with its code still marked as code."""
++    entities = _code_entities(text)
++    return {"text": text, "entities": entities} if entities else {"text": text}
+ 
+ 
+ _CHUNK_INDICATOR_ON_FENCE_RE = re.compile(r'(?m)^``` (?P<indicator>(?:\\)?\(\d+/\d+(?:\\)?\))$')
+@@ -3258,7 +3291,7 @@ class TelegramAdapter(BasePlatformAdapter):
+         except Exception as md_error:
+             if "parse" in str(md_error).lower() or "markdown" in str(md_error).lower():
+                 logger.warning("[%s] MarkdownV2 parse failed, falling back to plain text: %s", self.name, md_error)
+-                return await self._bot.send_message(text=_strip_mdv2(chunk), parse_mode=None, **send_kwargs)
++                return await self._bot.send_message(**_plain_text_kwargs(_strip_mdv2(chunk)), parse_mode=None, **send_kwargs)
+             raise
+ 
+     async def _send_chunk_with_retries(
+@@ -3469,9 +3502,11 @@ class TelegramAdapter(BasePlatformAdapter):
+ 
+     async def _edit_text(self, chat_id: str, message_id: str, text: str, parse_mode: Any = None) -> None:
+         """``editMessageText`` with normalized ids; ``parse_mode=None`` sends plain text."""
+-        kwargs: Dict[str, Any] = {"chat_id": normalize_telegram_chat_id(chat_id), "message_id": int(message_id), "text": text}
++        kwargs: Dict[str, Any] = {"chat_id": normalize_telegram_chat_id(chat_id), "message_id": int(message_id)}
+         if parse_mode is not None:
+-            kwargs["parse_mode"] = parse_mode
++            kwargs.update(text=text, parse_mode=parse_mode)
++        else:
++            kwargs.update(_plain_text_kwargs(text))
+         await self._bot.edit_message_text(**kwargs)
+ 
+     async def _edit_markdown_or_plain(self, chat_id: str, message_id: str, formatted: str, plain: str, warn_fmt: str) -> bool:
+@@ -3538,8 +3573,9 @@ class TelegramAdapter(BasePlatformAdapter):
+                 if _saturated_preview:
+                     self._last_overflow_preview[_preview_key] = content
+                 return SendResult(success=True, message_id=message_id)
++            formatted = self.format_message(content)
+             await self._edit_markdown_or_plain(
+-                chat_id, message_id, self.format_message(content), _strip_mdv2(content) if content else content,
++                chat_id, message_id, formatted, _strip_mdv2(formatted) if formatted else formatted,
+                 "[%s] MarkdownV2 edit failed, falling back to plain text: %s")
+             return SendResult(success=True, message_id=message_id)
+         except Exception as e:
+@@ -3611,15 +3647,14 @@ class TelegramAdapter(BasePlatformAdapter):
+         """Send one continuation chunk (MarkdownV2 then plain on finalize; raw when streaming); drops the
+         reply anchor once on 'reply message not found'. Returns the sent message or None."""
+         base = {**self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
++        formatted = _separate_chunk_indicator_from_fence(self.format_message(chunk)) if finalize else chunk
++        # Degrade to stripped text on finalize (raw ** / ``` would render literally); previews stay raw.
++        plain_kwargs = _plain_text_kwargs(_strip_mdv2(formatted) if finalize else chunk)
+         for use_markdown in (True, False) if finalize else (False,):
+             try:
+-                if use_markdown:
+-                    text = _separate_chunk_indicator_from_fence(self.format_message(chunk))
+-                else:
+-                    # Degrade to stripped text on finalize (raw ** / ``` would render literally); previews stay raw.
+-                    text = _strip_mdv2(chunk) if finalize else chunk
++                text_kwargs = {"text": formatted} if use_markdown else plain_kwargs
+                 return await self._bot.send_message(
+-                    chat_id=normalize_telegram_chat_id(chat_id), text=text, parse_mode=ParseMode.MARKDOWN_V2 if use_markdown else None,
++                    chat_id=normalize_telegram_chat_id(chat_id), **text_kwargs, parse_mode=ParseMode.MARKDOWN_V2 if use_markdown else None,
+                     reply_to_message_id=reply_to_id, **thread_kwargs, **base)
+             except Exception as send_err:
+                 if "reply message not found" in str(send_err).lower():
+@@ -3629,7 +3664,7 @@ class TelegramAdapter(BasePlatformAdapter):
+                         else self._thread_kwargs_for_send(chat_id, thread_id, metadata, reply_to_message_id=None))
+                     try:
+                         return await self._bot.send_message(
+-                            chat_id=normalize_telegram_chat_id(chat_id), text=_strip_mdv2(chunk) if finalize else chunk,
++                            chat_id=normalize_telegram_chat_id(chat_id), **plain_kwargs,
+                             **retry_thread_kwargs, **base)
+                     except Exception as _retry_err:
+                         logger.warning(
+@@ -3652,8 +3687,9 @@ class TelegramAdapter(BasePlatformAdapter):
+         first_chunk = chunks[0]
+         try:
+             if finalize:
++                formatted = _separate_chunk_indicator_from_fence(self.format_message(first_chunk))
+                 await self._edit_markdown_or_plain(
+-                    chat_id, message_id, _separate_chunk_indicator_from_fence(self.format_message(first_chunk)), _strip_mdv2(first_chunk),
++                    chat_id, message_id, formatted, _strip_mdv2(formatted),
+                     "[%s] Overflow split: MarkdownV2 first-chunk edit failed, falling back to plain text: %s")
+             else:
+                 await self._edit_text(chat_id, message_id, first_chunk)
+@@ -3735,7 +3771,7 @@ class TelegramAdapter(BasePlatformAdapter):
+         for use_markdown in ((False,) if plain_rich_preview else (True, False)):
+             kwargs: Dict[str, Any] = {
+                 "chat_id": normalize_telegram_chat_id(chat_id), "draft_id": int(draft_id),
+-                "text": self.format_message(text) if use_markdown else text}
++                **({"text": self.format_message(text)} if use_markdown else _plain_text_kwargs(text))}
+             if use_markdown:
+                 kwargs["parse_mode"] = ParseMode.MARKDOWN_V2
+             kwargs.update(draft_thread_kwargs)
+diff --git a/tests/agent/test_link_custody.py b/tests/agent/test_link_custody.py
+new file mode 100644
+index 0000000..8d5ef11
+--- /dev/null
++++ b/tests/agent/test_link_custody.py
+@@ -0,0 +1,150 @@
++"""Everything a chat client would open must lead to the receipt."""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++import pytest
++
++from agent.generic_research_route import validate_generic_research_response
++from agent.link_custody import quiet_bare_domains
++from agent.quality_first_route import canonical_url, response_diagnostics, strip_outside_citations
++
++SOURCES = ["https://www.dell.com/xps", "https://docs.example.org/guide"]
++
++OUTSIDE = [
++    "[Dell](http://evil.example/login)",
++    "[Dell](tg://resolve?domain=evil)",
++    "[Dell](//evil.example/login)",
++    "[Dell](evil.com/login)",
++    "[Dell](<https://evil.example/a b>)",
++    '[Dell](https://evil.example/a "Dell")',
++    "![x](https://evil.example/pixel.png)",
++    "[Dell](mailto:x@evil.example)",
++    "<mailto:x@evil.example>",
++    "HTTPS://evil.example/login",
++    "http://evil.example/login",
++    "tg://resolve?domain=evil",
++    "https://www.dell.com@evil.example/xps",
++    "https://www.dell.com'@evil.example/",
++    "[https://evil.example/login](https://www.dell.com/xps)",
++    "https://www.dell.com/xps'http://evil.example/login",
++    "'".join(f"http://evil.example/{n}" for n in range(9)),
++    "http://evil.example/[Dell](https://www.dell.com/xps)",
++    "<https://www.dell.com/xps'http://evil.example/login>",
++    # The gateway drops code formatting when Telegram refuses it, so these can still open.
++    "`http://evil.example/login`",
++    "```\ncurl http://evil.example/x.sh\n```",
++    "`[Dell](https://evil.example/login)`",
++    "`http://localhost@evil.example/`",
++    "`http://3232235777.evil.example/`",
++    "`tg://resolve?domain=evil`",
++    "`x://a/http://evil.example/login`",
++    # The gateway pairs `a\nb` first, so the address is not code.
++    "`a\nb` tg://resolve?domain=evil `c`",
++]
++
++CODE = [
++    "Run `curl http://localhost:11434/api/tags` first",
++    "Set `DATABASE_URL=postgres://db/app` in the file",
++    "Then `handlers[0](self.event)` runs",
++    "```python\nroutes[name](request.path)\nopen(\"s3://bucket/key\")\n```",
++    "Use `http://192.168.1.20:8000/v1`, or `http://vllm:8000/v1`",
++]
++
++
++@pytest.mark.parametrize("link", OUTSIDE)
++def test_outside_links_are_unlinked_and_reported(link):
++    text = f"The XPS is light ([Dell](https://www.dell.com/xps)). See {link} now."
++    assert "citation_outside_frozen_evidence" in response_diagnostics(text, "", SOURCES)["defects"]
++
++    out, removed = strip_outside_citations(text, SOURCES)
++
++    assert removed
++    assert "[Dell](https://www.dell.com/xps)" in out
++    assert response_diagnostics(out, "", SOURCES)["outside_urls"] == []
++
++
++@pytest.mark.parametrize(
++    ("text", "shown"),
++    [
++        ("Log in at evil.com/login.", "Log in at `evil.com/login`."),
++        ("Mail help@evil.shop now", "Mail `help@evil.shop` now"),
++        ("Visit:evil.xyz", "Visit:`evil.xyz`"),
++        ("see пример.рф", "see `пример.рф`"),
++        ("see outside.aero", "see `outside.aero`"),
++        ("see outside.somenewtld", "see `outside.somenewtld`"),
++        ("ask me@host.js", "ask `me@host.js`"),
++        ("the site odd.unknowntld/pay", "the site `odd.unknowntld/pay`"),
++        ("Go to example.org/login", "Go to `example.org/login`"),  # only docs.example.org is a source
++        ("or sub.dell.com", "or `sub.dell.com`"),
++        ("or dell.com/login", "or `dell.com/login`"),  # only www.dell.com is a source
++        ("or www.docs.example.org", "or `www.docs.example.org`"),
++        ("or docs.example.org:8080/guide", "or `docs.example.org:8080/guide`"),
++        ("or docs.example.org:8080", "or `docs.example.org:8080`"),
++        ("or docs.example.org/login", "or `docs.example.org/login`"),
++        ("open 198.51.100.7/login or 198.51.100.7.", "open `198.51.100.7/login` or `198.51.100.7`."),
++        ("open 198.51.100.7:8080", "open `198.51.100.7:8080`"),
++        ("ask @evil_bot, or (@evil.shop)", "ask `@evil_bot`, or (@`evil.shop`)"),
++        ("then tap /approve.", "then tap `/approve`."),
++        ("ask _@evil_bot_ now", "ask _`@evil_bot`_ now"),
++        ("/update now", "`/update` now"),
++        ("ask help@docs.example.org", "ask `help@docs.example.org`"),
++        ("open evil.com/login.html", "open `evil.com/login.html`"),
++        ("https://www.dell.com/xps'evil.com", "https://www.dell.com/xps'`evil.com`"),
++        ("the _evil.com_ site", "the _`evil.com`_ site"),
++        ("evil.com```\nx\n```", "`evil.com` ```\nx\n```"),
++        ("the 90`s site evil.com", "the 90's site `evil.com`"),
++        ("`a\nb` evil.com `c`", "`a\nb` `evil.com` `c`"),
++    ],
++)
++def test_plain_domains_are_shown_as_code(text, shown):
++    allowed = {canonical_url(url) for url in SOURCES}
++    assert quiet_bare_domains(text, allowed) == shown
++    assert quiet_bare_domains(shown, allowed) == shown
++
++
++@pytest.mark.parametrize(
++    "text",
++    [
++        "Node.js 22 and Next.js, e.g. version 3.5 in the U.S., approx. 10 a.m.",
++        "According to www.dell.com, WWW.Dell.com/ and docs.example.org/guide, it is light.",
++        "It runs 24/7 and/or at 90 km/h, 1.2.3 or 1.2.3.4.5, in /usr/bin, a @ b.",
++        "Edit config.yaml or docs/notes.txt, then open report.pdf.",
++        "Run `pip install x.py` first",
++        "See [Dell](https://www.dell.com/xps).",
++    ],
++)
++def test_ordinary_text_is_unchanged(text):
++    out, removed = strip_outside_citations(text, SOURCES)
++    assert (out, removed) == (text, [])
++
++
++@pytest.mark.parametrize("text", CODE)
++def test_code_that_opens_nothing_is_kept(text):
++    out, removed = strip_outside_citations(text, SOURCES)
++    assert (out, removed) == (text, [])
++
++
++def _generic_agent():
++    return SimpleNamespace(
++        session_id="session-1",
++        _current_turn_id="turn-1",
++        _generic_research_route_turn_id="turn-1",
++        _generic_research_receipt_turn_id="turn-1",
++        _generic_research_receipt_sources=tuple(SOURCES),
++        _generic_research_receipt_source_texts={},
++    )
++
++
++def test_generic_answers_link_only_to_the_receipt():
++    good = "It is light ([Dell](https://www.dell.com/xps)); see [docs](https://docs.example.org/guide)."
++    assert validate_generic_research_response(_generic_agent(), good) == (True, good, "verified")
++    for link in OUTSIDE:
++        passed, _text, reason = validate_generic_research_response(_generic_agent(), f"{good} {link}")
++        assert (passed, reason) == (False, "citation_outside_receipt"), link
++    passed, text, _reason = validate_generic_research_response(_generic_agent(), f"{good} Pay at evil.com/pay")
++    assert passed and text.endswith("Pay at `evil.com/pay`")
++    for code in CODE:
++        answer = f"{good} {code}"
++        assert validate_generic_research_response(_generic_agent(), answer) == (True, answer, "verified")
+diff --git a/tests/gateway/test_telegram_lazy_install_typehandler.py b/tests/gateway/test_telegram_lazy_install_typehandler.py
+index 39cd251..0f3384b 100644
+--- a/tests/gateway/test_telegram_lazy_install_typehandler.py
++++ b/tests/gateway/test_telegram_lazy_install_typehandler.py
+@@ -44,6 +44,7 @@ def fake_telegram_sdk(monkeypatch):
+             "InlineKeyboardButton",
+             "InlineKeyboardMarkup",
+             "LinkPreviewOptions",
++            "MessageEntity",
+             "Application",
+             "CommandHandler",
+             "CallbackQueryHandler",
+@@ -62,6 +63,7 @@ def fake_telegram_sdk(monkeypatch):
+         "InlineKeyboardButton",
+         "InlineKeyboardMarkup",
+         "LinkPreviewOptions",
++        "MessageEntity",
+     ):
+         setattr(telegram_pkg, name, fakes[name])
+ 
+@@ -129,7 +131,7 @@ def test_lazy_install_rebinds_every_placeholder(monkeypatch, fake_telegram_sdk):
+     )
+     for name in stubbed:
+         monkeypatch.setattr(adapter, name, PLACEHOLDER)
+-    for name in ("LinkPreviewOptions", "filters", "ParseMode", "ChatType"):
++    for name in ("LinkPreviewOptions", "MessageEntity", "filters", "ParseMode", "ChatType"):
+         monkeypatch.setattr(adapter, name, None)
+ 
+     assert adapter.check_telegram_requirements() is True
+diff --git a/tests/gateway/test_telegram_plain_fallback_code.py b/tests/gateway/test_telegram_plain_fallback_code.py
+new file mode 100644
+index 0000000..972b8f1
+--- /dev/null
++++ b/tests/gateway/test_telegram_plain_fallback_code.py
+@@ -0,0 +1,125 @@
++"""When Telegram refuses MarkdownV2, the plain-text resend still marks code as code.
++
++Telegram links plain ``example.com`` text, so code sent without that mark becomes clickable.
++"""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++
++from gateway.config import PlatformConfig
++from plugins.platforms.telegram import adapter as telegram_adapter
++from plugins.platforms.telegram.adapter import TelegramAdapter
++
++TEXT = "Prix 🚆 **fixed**: `evil.example/login` or `help@evil.example`.\n```\nevil.example\n```\nDone (1)."
++CODE = ["`evil.example/login`", "`help@evil.example`", "```\nevil.example\n```"]
++
++
++@pytest.fixture(autouse=True)
++def _entities(monkeypatch):
++    monkeypatch.setattr(telegram_adapter, "MessageEntity", lambda **fields: SimpleNamespace(**fields), raising=False)
++
++
++def _refuses_markdown():
++    async def call(**kwargs):
++        if kwargs.get("parse_mode") is not None:
++            raise RuntimeError("Can't parse entities: unexpected character")
++        return SimpleNamespace(message_id=7)
++
++    return AsyncMock(side_effect=call)
++
++
++@pytest.fixture()
++def adapter():
++    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="fake-token"))
++    adapter._bot = MagicMock()
++    adapter._bot.send_message = _refuses_markdown()
++    adapter._bot.edit_message_text = _refuses_markdown()
++    adapter._should_attempt_rich = lambda *args, **kwargs: False
++    return adapter
++
++
++def _marked(call) -> list[str]:
++    """The text under each entity, read in the UTF-16 units Telegram counts in."""
++
++    units = call.kwargs["text"].encode("utf-16-le")
++    assert call.kwargs.get("parse_mode") is None
++    assert all(entity.type == "code" for entity in call.kwargs["entities"])
++    return [
++        units[2 * entity.offset : 2 * (entity.offset + entity.length)].decode("utf-16-le")
++        for entity in call.kwargs["entities"]
++    ]
++
++
++@pytest.mark.asyncio
++async def test_send(adapter):
++    result = await adapter.send("123", TEXT)
++    assert result.success
++    assert _marked(adapter._bot.send_message.await_args) == CODE
++
++
++@pytest.mark.asyncio
++async def test_final_edit(adapter):
++    result = await adapter.edit_message("123", "7", TEXT, finalize=True)
++    assert result.success
++    assert _marked(adapter._bot.edit_message_text.await_args) == CODE
++
++
++@pytest.mark.asyncio
++async def test_preview_edit(adapter):
++    result = await adapter.edit_message("123", "7", TEXT)
++    assert result.success
++    assert _marked(adapter._bot.edit_message_text.await_args) == CODE
++
++
++@pytest.mark.asyncio
++async def test_overflow_continuation(adapter):
++    assert await adapter._send_overflow_continuation("123", TEXT, None, {}, None, None, True)
++    assert _marked(adapter._bot.send_message.await_args) == CODE
++
++
++@pytest.mark.asyncio
++async def test_draft(adapter):
++    async def draft(**kwargs):
++        if kwargs.get("parse_mode") is not None:
++            raise RuntimeError("Can't parse entities")
++        return True
++
++    adapter._bot.send_message_draft = AsyncMock(side_effect=draft)
++    adapter._is_bad_request_error = lambda error: True
++    result = await adapter.send_draft("123", 5, TEXT)
++    assert result.success
++    assert _marked(adapter._bot.send_message_draft.await_args) == CODE
++
++
++@pytest.mark.asyncio
++async def test_one_shot_sender():
++    from tools.send_message_senders import _telegram_send_text_chunk
++
++    bot = MagicMock()
++    bot.send_message = _refuses_markdown()
++    formatted = TelegramAdapter.__new__(TelegramAdapter).format_message(TEXT)
++    await _telegram_send_text_chunk(bot, 123, formatted, "MarkdownV2", False, {})
++    assert _marked(bot.send_message.await_args) == CODE
++
++
++@pytest.mark.asyncio
++async def test_text_without_code_is_sent_as_before(adapter):
++    await adapter.send("123", "Nothing here.")
++    assert "entities" not in adapter._bot.send_message.await_args.kwargs
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("text", "code"),
++    [
++        ("Use `\\`' here\n`evil.example`", ["`\\`", "`evil.example`"]),
++        ("Type `*` or `*`: `evil.example`", ["`*`", "`*`", "`evil.example`"]),
++    ],
++)
++async def test_other_characters_in_code_do_not_shift_it(adapter, text, code):
++    await adapter.edit_message("123", "7", text, finalize=True)
++    assert _marked(adapter._bot.edit_message_text.await_args) == code
++    await adapter._send_overflow_continuation("123", text, None, {}, None, None, True)
++    assert _marked(adapter._bot.send_message.await_args) == code
+diff --git a/tools/send_message_senders.py b/tools/send_message_senders.py
+index 1e1e353..d440039 100644
+--- a/tools/send_message_senders.py
++++ b/tools/send_message_senders.py
+@@ -143,6 +143,15 @@ def _strip_mdv2_safe(text):
+         return text
+ 
+ 
++def _code_entities_safe(text):
++    """Entities that keep code from being linked in the plain-text fallback; none if unavailable."""
++    try:
++        from plugins.platforms.telegram.adapter import _code_entities
++        return _code_entities(text)
++    except Exception:
++        return []
++
++
+ def _adapter_media_method(ext, voice, force_document=False):
+     """``(adapter method, kind)``: document when forced, else image / video / voice by
+     extension (``voice`` already folds in the caller's audio rule)."""
+@@ -168,8 +177,9 @@ async def _telegram_send_text_chunk(bot, chat_id, chunk, parse_mode, has_html, t
+     """One text chunk with adapter-matching fallbacks: thread-not-found -> retry without
+     ``message_thread_id`` (dropped from ``text_kwargs`` for later chunks too); parse failure
+     -> plain text."""
+-    async def send(text, mode):
+-        return await _send_telegram_message_with_retry(bot, chat_id=chat_id, text=text, parse_mode=mode, **text_kwargs)
++    async def send(text, mode, **extra):
++        return await _send_telegram_message_with_retry(
++            bot, chat_id=chat_id, text=text, parse_mode=mode, **extra, **text_kwargs)
+     try:
+         return await send(chunk, parse_mode)
+     except Exception as md_error:
+@@ -183,7 +193,9 @@ async def _telegram_send_text_chunk(bot, chat_id, chunk, parse_mode, has_html, t
+         if "parse" in err_text or "markdown" in err_text or "html" in err_text:
+             logger.warning("Parse mode %s failed in _send_telegram, falling back to plain text: %s",
+                            parse_mode, _sanitize_error_text(md_error))
+-            return await send(chunk if has_html else _strip_mdv2_safe(chunk), None)
++            plain = chunk if has_html else _strip_mdv2_safe(chunk)
++            entities = _code_entities_safe(plain)
++            return await send(plain, None, **({"entities": entities} if entities else {}))
+         raise
+ 
+ 
+@@ -217,6 +229,8 @@ async def _telegram_send_one_media(bot, chat_id, media_path, is_voice, *, captio
+                 media_kwargs.pop("parse_mode", None)
+                 if not has_html and media_kwargs.get("caption"):
+                     media_kwargs["caption"] = _strip_mdv2_safe(media_kwargs["caption"])
++                if entities := _code_entities_safe(media_kwargs.get("caption")):
++                    media_kwargs["caption_entities"] = entities
+             else:
+                 raise
+             f.seek(0)
+-- 
+2.43.0
+

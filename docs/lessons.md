@@ -207,3 +207,12 @@ through the chat front end, not by unit tests.
 47. **The model can plan in the visible answer** (0033). About 1% of answers carried working notes ("Need maybe
     ...", "Let's craft final ...") and earlier drafts before the real answer, and passed validation because they
     cited the evidence. Keep the last clean draft, or reject.
+48. **The gate and the shell read the same command differently** (0034, 0037). The travel gate checked a command with
+    `shlex` and passed the original text to `bash -c`. Refusing `$` closed one gap and left brace expansion open:
+    `{/usr/bin,'-c...'}/python3` is one word to `shlex` and two to bash. Don't list the characters a shell treats
+    specially. Run the parsed words, each quoted.
+49. **A rewrite is not a check** (0037). "Fetch only searched URLs" was a step that repaired calls it understood and
+    let the rest through: a bare string, a list of objects, a batch with another tool. Enforce the rule at the last
+    point before dispatch, on the argument in every shape the tool accepts, and refuse what doesn't parse.
+50. **A link is whatever the chat client makes clickable** (0036). The citation checks looked for `https://`. Telegram
+    also links `http://`, `tg://` and plain `example.com/login`. Test link rules with what the client opens.
