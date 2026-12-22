@@ -1,4 +1,4 @@
-From b30477d4b61ce2d94cac08aff2e4ef403dbf7731 Mon Sep 17 00:00:00 2001
+From 9b8f87f86b4761991240906d888a9aee3f797992 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 37/37] B70: travel turns run, read, fetch and publish only
@@ -17,6 +17,10 @@ The same turn reads pages from the open web, so on it:
   last delivered preview, for that preview's receipt with unchanged bytes, and
   no tool may write the receipt.
 
+A preview counts as delivered once the gateway's delivery ledger shows that the
+platform accepted it after the receipt was written. Otherwise the approval
+publishes nothing and the turn shows the preview again.
+
 The product and generic routes had the search-result rule only as a rewrite
 that skipped several call shapes (a bare string, a list of objects, a batch
 with another tool, a second URL with a broken port). before_agent_tool_call now
@@ -25,23 +29,26 @@ enforces it on all three routes.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
 ---
- agent/agent_init.py                           |   3 +
+ agent/agent_init.py                           |   6 +
  agent/generic_research_route.py               |  11 +-
- agent/research_contract.py                    | 178 +++++++++++--
- agent/research_loop.py                        |   2 +
- agent/research_session.py                     |   3 +
- agent/research_turn_context.py                |  12 +
- agent/research_url_custody.py                 | 190 ++++++++++++++
- agent/travel_approval.py                      | 234 ++++++++++++++++++
+ agent/research_contract.py                    | 178 +++++++--
+ agent/research_loop.py                        |   3 +
+ agent/research_session.py                     |   4 +
+ agent/research_turn_context.py                |  13 +
+ agent/research_url_custody.py                 | 190 ++++++++++
+ agent/travel_approval.py                      | 286 ++++++++++++++
  agent/travel_terminal_policy.py               |   6 +
  agent/verified_tool_delivery.py               |  24 +-
+ gateway/delivery_ledger.py                    |  26 +-
+ gateway/run_turn_runner.py                    |   2 +
  .../agent/test_generic_research_open_ended.py |   4 +
  tests/agent/test_generic_research_route.py    |   3 +
- tests/agent/test_research_extract_custody.py  |  99 ++++++++
- tests/agent/test_travel_approval.py           | 192 ++++++++++++++
- tests/agent/test_travel_custody.py            | 228 +++++++++++++++++
+ tests/agent/test_research_extract_custody.py  |  99 +++++
+ tests/agent/test_travel_approval.py           | 350 ++++++++++++++++++
+ tests/agent/test_travel_custody.py            | 228 ++++++++++++
  tests/agent/test_travel_route.py              |  17 +-
- 16 files changed, 1173 insertions(+), 33 deletions(-)
+ .../gateway/test_display_null_turn_wiring.py  |  11 +-
+ 19 files changed, 1423 insertions(+), 38 deletions(-)
  create mode 100644 agent/research_url_custody.py
  create mode 100644 agent/travel_approval.py
  create mode 100644 tests/agent/test_research_extract_custody.py
@@ -49,15 +56,18 @@ Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
  create mode 100644 tests/agent/test_travel_custody.py
 
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index 8429b69..3c60040 100644
+index 8429b69..cdac76e 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -673,6 +673,9 @@ def _init_turn_state(agent, run_budget_seconds):
+@@ -673,6 +673,12 @@ def _init_turn_state(agent, run_budget_seconds):
      agent._travel_publication_route_turn_id = None
      agent._travel_publication_route_session_latched = False
      agent._travel_publication_route_session_id = None
 +    agent._travel_publication_approval_turn_id = None
-+    agent._travel_delivered_preview = None
++    agent._travel_preview = None
++    agent._travel_preview_redelivery_turn_id = None
++    agent._travel_preview_redelivery = ""
++    agent._delivery_ledger_session_key = None
 +    agent._research_url_custody = None
      agent._product_research_route_turn_id = None
      agent._product_research_initial_turn_id = None
@@ -408,45 +418,55 @@ index 8640425..2f83ade 100644
      # so its search failures do not pass through ResearchContractController.
      # Promote the same structured terminal outcome to the turn-level halt latch
 diff --git a/agent/research_loop.py b/agent/research_loop.py
-index 3c0a735..d64eea4 100644
+index 3c0a735..8833303 100644
 --- a/agent/research_loop.py
 +++ b/agent/research_loop.py
 @@ -451,6 +451,8 @@ def after_research_tools(agent, s):
              agent._safe_print(f'\n{s.final_response}\n')
          return 'break'
      if _travel_approval_delivery is not None:
-+        from agent.travel_approval import record_delivered_travel_preview
-+        record_delivered_travel_preview(agent, s.assistant_message.tool_calls, _current_tool_results)
++        from agent.travel_approval import record_travel_preview
++        record_travel_preview(agent, s.assistant_message.tool_calls, _current_tool_results)
          s.final_response, _travel_failed = _travel_approval_delivery
          s.failed = _travel_failed
          s._turn_exit_reason = 'travel_research_approval_delivery'
+@@ -748,6 +750,7 @@ def initialize_research_loop(agent, s):
+     )
+     from agent.product_route import PRODUCT_RESEARCH_RESTART_RESUME_RESPONSE
+     for key, text, reason, failed in (
++        ("_travel_preview_redelivery_turn_id", getattr(agent, "_travel_preview_redelivery", ""), "travel_preview_redelivery", False),
+         ("_product_research_restart_resume_turn_id", PRODUCT_RESEARCH_RESTART_RESUME_RESPONSE, "product_research_restart_resume_blocked", True),
+         ("_parallel_research_quarantine_turn_id", RESEARCH_RESULT_QUARANTINED_RESPONSE, "research_result_quarantined", True),
+         ("_parallel_research_retry_block_turn_id", RESEARCH_RETRY_BLOCKED_RESPONSE, "research_retry_blocked", True),
 diff --git a/agent/research_session.py b/agent/research_session.py
-index 867d00f..7602f07 100644
+index 867d00f..6e949f0 100644
 --- a/agent/research_session.py
 +++ b/agent/research_session.py
-@@ -37,6 +37,9 @@ def reset_research_session(agent):
+@@ -37,6 +37,10 @@ def reset_research_session(agent):
      agent._travel_publication_route_turn_id = None
      agent._travel_publication_route_session_latched = False
      agent._travel_publication_route_session_id = None
 +    agent._travel_publication_approval_turn_id = None
-+    agent._travel_delivered_preview = None
++    agent._travel_preview = None
++    agent._travel_preview_redelivery_turn_id = None
 +    agent._research_url_custody = None
      agent._product_research_route_turn_id = None
      agent._product_research_initial_turn_id = None
      agent._product_research_restart_resume_turn_id = None
 diff --git a/agent/research_turn_context.py b/agent/research_turn_context.py
-index 2bc1bce..7675b38 100644
+index 2bc1bce..8cab980 100644
 --- a/agent/research_turn_context.py
 +++ b/agent/research_turn_context.py
-@@ -32,6 +32,7 @@ def admit_research_context(agent, user_message, persist_user_message, conversati
+@@ -32,6 +32,8 @@ def admit_research_context(agent, user_message, persist_user_message, conversati
      agent._parallel_research_retry_block_turn_id = None
      agent._parallel_research_wave_conflict_turn_id = None
      agent._travel_publication_route_turn_id = None
 +    agent._travel_publication_approval_turn_id = None
++    agent._travel_preview_redelivery_turn_id = None
      agent._product_research_route_turn_id = None
      agent._product_research_initial_turn_id = None
      agent._product_research_operator_prompt = ""
-@@ -157,7 +158,18 @@ def admit_research_context(agent, user_message, persist_user_message, conversati
+@@ -157,7 +159,18 @@ def admit_research_context(agent, user_message, persist_user_message, conversati
              )
          )
          if travel_session_active:
@@ -663,16 +683,20 @@ index 0000000..6a8f6fa
 +]
 diff --git a/agent/travel_approval.py b/agent/travel_approval.py
 new file mode 100644
-index 0000000..2775dd4
+index 0000000..1aae16f
 --- /dev/null
 +++ b/agent/travel_approval.py
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,286 @@
 +"""Operator approval of one delivered travel preview.
 +
 +The controller ends its turn with a hash-bound preview that asks the operator to
 +approve publication. ``publish_travel.py`` is admitted only on the turn that
 +carries that approval, and only for the receipt of the last delivered preview
 +with the SHA-256 the controller printed beside that preview.
++
++A preview is delivered once the platform accepted it, which the gateway's delivery
++ledger records. An approval of a preview without that record publishes nothing: the
++turn shows the preview again instead.
 +"""
 +
 +from __future__ import annotations
@@ -681,9 +705,12 @@ index 0000000..2775dd4
 +from dataclasses import dataclass
 +import hashlib
 +import json
++import logging
 +from pathlib import Path
 +import re
 +from typing import Any
++
++logger = logging.getLogger(__name__)
 +
 +RECEIPT_NAME = "publication-receipt.json"
 +_MAX_RECEIPT_BYTES = 16 * 1024 * 1024
@@ -700,14 +727,22 @@ index 0000000..2775dd4
 +    r"(?:[, ]+(?:please|now|thanks))?[.! ]*$",
 +    re.IGNORECASE,
 +)
++_REDELIVERY_NOTE = (
++    "I have no record that this preview reached you, so nothing was published. "
++    "Here it is again. Reply to approve it."
++)
++_LEDGER_OFF_NOTE = (
++    "Nothing was published. Publishing from this chat needs a record that the preview "
++    "reached you, and gateway.delivery_ledger is off. Turn it on, then approve again."
++)
 +_RERUN_NOTE_RE = re.compile(
 +    r"^TRAVEL_RESEARCH_RUNNER_NOTE run_dir .+ was not empty; this run uses the new directory (?P<run_dir>/.+)$"
 +)
 +
 +
 +@dataclass(frozen=True)
-+class DeliveredTravelPreview:
-+    """The receipt behind one delivered preview, and what the operator saw."""
++class TravelPreview:
++    """One preview the controller produced, and the receipt behind it."""
 +
 +    session_id: str
 +    text: str
@@ -781,30 +816,30 @@ index 0000000..2775dd4
 +        return None
 +
 +
-+def _delivered_preview(
++def _controller_preview(
 +    agent: Any, tool_calls: Sequence[Any], tool_results: Sequence[Mapping[str, Any]]
-+) -> DeliveredTravelPreview | None:
++) -> TravelPreview | None:
 +    found = _delivery_receipt(tool_calls, tool_results)
 +    if found is None:
 +        return None
-+    return DeliveredTravelPreview(
++    return TravelPreview(
 +        str(getattr(agent, "session_id", "") or ""), found[0], str(found[1]), found[2]
 +    )
 +
 +
-+def record_delivered_travel_preview(
++def record_travel_preview(
 +    agent: Any, tool_calls: Sequence[Any], tool_results: Sequence[Mapping[str, Any]]
 +) -> None:
-+    """Remember which receipt the preview being delivered stands for.
++    """Remember which receipt the preview about to be sent stands for.
 +
 +    The digest is the one the controller printed. Hashing the file here instead
 +    would accept a receipt that changed since the controller wrote it.
 +    """
 +
-+    agent._travel_delivered_preview = _delivered_preview(agent, tool_calls, tool_results)
++    agent._travel_preview = _controller_preview(agent, tool_calls, tool_results)
 +
 +
-+def _preview_from_history(agent: Any, history: Any) -> DeliveredTravelPreview | None:
++def _preview_from_history(agent: Any, history: Any) -> TravelPreview | None:
 +    """Recover the last preview from the transcript after a gateway restart."""
 +
 +    if not isinstance(history, (list, tuple)):
@@ -821,7 +856,7 @@ index 0000000..2775dd4
 +            if not isinstance(follower, Mapping) or follower.get("role") != "tool":
 +                break
 +            results.append(follower)
-+        preview = _delivered_preview(agent, calls, results)
++        preview = _controller_preview(agent, calls, results)
 +        if preview is not None:
 +            return preview
 +    return None
@@ -836,23 +871,60 @@ index 0000000..2775dd4
 +    return ""
 +
 +
++def _preview_delivered(session_key: str, preview: TravelPreview) -> bool:
++    """Whether the ledger shows this preview sent since its receipt was written.
++
++    An earlier run can have had the same text, so an older delivery does not count.
++    """
++
++    from gateway.delivery_ledger import text_delivered
++
++    receipt = Path(preview.receipt_path)
++    try:
++        # A changed receipt has a later time too. The publisher check reports that one.
++        unchanged = _receipt_sha256(receipt) == preview.receipt_sha256
++        since = receipt.stat().st_mtime if unchanged else 0.0
++        return text_delivered(session_key, preview.text, since)
++    except Exception:
++        logger.warning("travel preview delivery could not be checked", exc_info=True)
++        return False
++
++
++def _delivery_ledger_enabled() -> bool:
++    from gateway.delivery_ledger import ledger_enabled
++
++    return ledger_enabled()
++
++
 +def arm_travel_publication_approval(
 +    agent: Any, message: Any, conversation_history: Any, turn_id: str
 +) -> bool:
-+    """Arm this turn when the operator approves the last delivered preview."""
++    """Arm this turn when the operator approves the last delivered preview.
++
++    When the gateway cannot show that the preview arrived, this turn sends it again.
++    """
 +
 +    agent._travel_publication_approval_turn_id = None
-+    preview = getattr(agent, "_travel_delivered_preview", None)
++    agent._travel_preview_redelivery_turn_id = None
++    preview = getattr(agent, "_travel_preview", None)
 +    if (
-+        not isinstance(preview, DeliveredTravelPreview)
++        not isinstance(preview, TravelPreview)
 +        or preview.session_id != str(getattr(agent, "session_id", "") or "")
 +    ):
 +        preview = _preview_from_history(agent, conversation_history)
-+        agent._travel_delivered_preview = preview
++        agent._travel_preview = preview
 +    if preview is None:
 +        return False
-+    follows_preview = _last_assistant_text(conversation_history) == preview.text.strip()
++    follows_preview = _last_assistant_text(conversation_history).endswith(preview.text.strip())
 +    if not travel_publication_approval_requested(message, follows_preview=follows_preview):
++        return False
++    # Set by the gateway. A terminal or API reply is returned by the turn itself.
++    session_key = getattr(agent, "_delivery_ledger_session_key", None)
++    if session_key and not _preview_delivered(session_key, preview):
++        agent._travel_preview_redelivery = (
++            f"{_REDELIVERY_NOTE}\n\n{preview.text}" if _delivery_ledger_enabled() else _LEDGER_OFF_NOTE
++        )
++        agent._travel_preview_redelivery_turn_id = turn_id
 +        return False
 +    agent._travel_publication_approval_turn_id = turn_id
 +    return True
@@ -862,12 +934,12 @@ index 0000000..2775dd4
 +    """Reject the publisher unless this turn approved exactly this receipt."""
 +
 +    turn_id = getattr(agent, "_current_turn_id", None)
-+    preview = getattr(agent, "_travel_delivered_preview", None)
++    preview = getattr(agent, "_travel_preview", None)
 +    if (
 +        not isinstance(turn_id, str)
 +        or not turn_id
 +        or getattr(agent, "_travel_publication_approval_turn_id", None) != turn_id
-+        or not isinstance(preview, DeliveredTravelPreview)
++        or not isinstance(preview, TravelPreview)
 +    ):
 +        return (
 +            "publish_travel.py runs only on the turn in which the operator approves "
@@ -895,9 +967,9 @@ index 0000000..2775dd4
 +
 +__all__ = [
 +    "RECEIPT_NAME",
-+    "DeliveredTravelPreview",
++    "TravelPreview",
 +    "arm_travel_publication_approval",
-+    "record_delivered_travel_preview",
++    "record_travel_preview",
 +    "travel_publication_approval_requested",
 +    "travel_publish_reason",
 +]
@@ -974,6 +1046,74 @@ index fd2b138..fe8fb25 100644
          and command_tokens[2].startswith("/")
          and "/raw/travel/" in command_tokens[2]
          and command_tokens[2].endswith(".json")
+diff --git a/gateway/delivery_ledger.py b/gateway/delivery_ledger.py
+index ae37d36..3d8a37d 100644
+--- a/gateway/delivery_ledger.py
++++ b/gateway/delivery_ledger.py
+@@ -22,7 +22,7 @@ import time
+ from typing import Any, Dict, List, Optional
+ 
+ from hermes_cli.sqlite_util import add_column_if_missing
+-from hermes_constants import get_hermes_home
++from hermes_constants import get_hermes_home, get_process_hermes_home
+ 
+ logger = logging.getLogger(__name__)
+ _DB_LOCK = threading.Lock()
+@@ -142,12 +142,12 @@ def _db_path():
+     return get_hermes_home() / "state.db"
+ 
+ 
+-def _connect() -> sqlite3.Connection:
++def _connect(path=None) -> sqlite3.Connection:
+     from hermes_cli.sqlite_util import open_db
+ 
+     # Shared state.db: SessionDB owns the durable PRAGMA set; this opener keeps the plain-tuple rows
+     # and the 10 s busy timeout it always had.
+-    return open_db(_db_path(), db_label="state.db (delivery_ledger)", busy_timeout_ms=10_000,
++    return open_db(path or _db_path(), db_label="state.db (delivery_ledger)", busy_timeout_ms=10_000,
+                    row_factory=None, initialize=_initialize_schema)
+ 
+ 
+@@ -290,6 +290,26 @@ def _update_state(obligation_id: str, state: str, error: str = "") -> None:
+             (state, time.time(), error[:500] if error else None, obligation_id))
+ 
+ 
++def text_delivered(session_key: str, text: str, since: float = 0.0) -> bool:
++    """Whether the platform accepted a final response containing ``text`` that was recorded at or after
++    ``since``. Whitespace is compared loosely: sending trims it. A multiplexed gateway may record under the
++    process home while the agent runs under its profile's, so both ledgers are read."""
++    wanted = " ".join(text.split())
++    if not wanted:
++        return False
++    for path in dict.fromkeys((_db_path(), get_process_hermes_home() / "state.db")):
++        conn = _connect(path)
++        try:
++            rows = conn.execute(
++                """SELECT content FROM delivery_obligations
++                   WHERE session_key=? AND state='delivered' AND created_at>=?""", (session_key, since)).fetchall()
++        finally:
++            conn.close()
++        if any(wanted in " ".join(content.split()) for (content,) in rows):
++            return True
++    return False
++
++
+ def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,
+                  needs_marker: bool, runtime: bool = False, flood: bool = False,
+                  last_error: Optional[str] = None) -> Dict[str, Any]:
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index a582971..8160c3f 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -1222,6 +1222,8 @@ class TurnRunner:
+         agent.notice_clear_callback = None  # sends can't be retracted
+         agent.event_callback = ctx._event_callback_sync
+         agent.reasoning_config, agent.service_tier = reasoning_config, runner._service_tier
++        # This agent's final replies go through the delivery ledger, under this key.
++        agent._delivery_ledger_session_key = ctx.session_key
+         self._merge_turn_request_overrides(agent, turn_route)
+         # Must-deliver notes for THIS turn ride the current user message (api_content sidecar), never
+         # the system prompt. Assigned unconditionally so a reused agent never replays a stale note.
 diff --git a/tests/agent/test_generic_research_open_ended.py b/tests/agent/test_generic_research_open_ended.py
 index fc47f60..a28a78b 100644
 --- a/tests/agent/test_generic_research_open_ended.py
@@ -1131,27 +1271,32 @@ index 0000000..a07982a
 +    assert _canonical_url("https://vendor.example:70000/") == ""
 diff --git a/tests/agent/test_travel_approval.py b/tests/agent/test_travel_approval.py
 new file mode 100644
-index 0000000..7e58da8
+index 0000000..2b464eb
 --- /dev/null
 +++ b/tests/agent/test_travel_approval.py
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,350 @@
 +"""The travel publisher needs the operator's approval of one delivered preview."""
 +
 +from __future__ import annotations
 +
 +import hashlib
 +import json
++import os
 +from pathlib import Path
++import time
 +from types import SimpleNamespace
 +
 +import pytest
 +
 +from agent.research_contract import before_agent_tool_call
++from agent.research_loop import initialize_research_loop
 +from agent.travel_approval import (
 +    arm_travel_publication_approval,
-+    record_delivered_travel_preview,
++    record_travel_preview,
 +    travel_publication_approval_requested,
 +)
++from gateway import delivery_ledger
++from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 +
 +PREVIEW = (
 +    "Research is ready for review: Savannah weekend guide\n\n"
@@ -1255,7 +1400,7 @@ index 0000000..7e58da8
 +def test_approval_admits_the_delivered_receipt_once_it_is_approved(travel):
 +    run = Run(travel.raw, "run-1")
 +    agent = travel.new_agent()
-+    record_delivered_travel_preview(agent, run.calls, run.results)
++    record_travel_preview(agent, run.calls, run.results)
 +    assert travel.publish(agent, run).code == "travel_publication_not_approved"
 +
 +    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is True
@@ -1270,7 +1415,7 @@ index 0000000..7e58da8
 +    old, new = Run(travel.raw, "run-1"), Run(travel.raw, "run-1-rerun-1", moved_from="run-1")
 +    agent = travel.new_agent()
 +    for run in (old, new):
-+        record_delivered_travel_preview(agent, run.calls, run.results)
++        record_travel_preview(agent, run.calls, run.results)
 +    assert arm_travel_publication_approval(agent, "yes", old.history + new.history, "turn-2")
 +    refused = travel.publish(agent, old)
 +    assert refused is not None and str(new.receipt) in refused.message
@@ -1280,7 +1425,7 @@ index 0000000..7e58da8
 +def test_changed_receipt_is_refused(travel):
 +    run = Run(travel.raw, "run-1")
 +    agent = travel.new_agent()
-+    record_delivered_travel_preview(agent, run.calls, run.results)
++    record_travel_preview(agent, run.calls, run.results)
 +    run.receipt.write_text("{}", encoding="utf-8")
 +    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2")
 +    assert "changed" in travel.publish(agent, run).message
@@ -1290,7 +1435,7 @@ index 0000000..7e58da8
 +    run = Run(travel.raw, "run-1")
 +    agent = travel.new_agent()
 +    run.receipt.write_text("{}", encoding="utf-8")
-+    record_delivered_travel_preview(agent, run.calls, run.results)
++    record_travel_preview(agent, run.calls, run.results)
 +    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2")
 +    assert "changed" in travel.publish(agent, run).message
 +
@@ -1327,6 +1472,159 @@ index 0000000..7e58da8
 +    agent._current_turn_id = "turn-3"
 +    admit_research_context(agent, "more results", "more results", run.history, "turn-3")
 +    assert travel.publish(agent, run) is not None
++
++
++CHAT = "agent:main:telegram:dm:7"
++
++
++def _gateway_agent(travel):
++    agent = travel.new_agent()
++    agent._delivery_ledger_session_key = CHAT
++    return agent
++
++
++def _reply(text, *, state, chat=CHAT, ref="m1"):
++    oid = delivery_ledger.compute_obligation_id(chat, ref, text)
++    delivery_ledger.record_obligation(
++        obligation_id=oid, session_key=chat, platform="telegram", chat_id="7", thread_id=None, content=text
++    )
++    delivery_ledger.mark_attempting(oid)
++    if state == "delivered":
++        delivery_ledger.mark_delivered(oid)
++    elif state == "failed":
++        delivery_ledger.mark_failed(oid, "send_path_degraded")
++
++
++def _asks_again(agent, turn_id="turn-2"):
++    """What the loop answers instead of calling the model, or None."""
++
++    state = SimpleNamespace(turn_id=turn_id, final_response=None, _turn_exit_reason=None, failed=None)
++    return state.final_response if initialize_research_loop(agent, state) else None
++
++
++@pytest.mark.parametrize("restarted", [False, True])
++@pytest.mark.parametrize("state", ["none", "attempting", "failed"])
++def test_a_preview_that_did_not_arrive_is_shown_again_instead_of_published(travel, state, restarted):
++    run = Run(travel.raw, "run-1")
++    agent = _gateway_agent(travel)
++    if not restarted:
++        record_travel_preview(agent, run.calls, run.results)
++    if state != "none":
++        _reply(PREVIEW, state=state)
++
++    assert arm_travel_publication_approval(agent, "publish it", run.history, "turn-2") is False
++    assert travel.publish(agent, run).code == "travel_publication_not_approved"
++    shown = _asks_again(agent)
++    assert shown.endswith(PREVIEW) and "nothing was published" in shown
++
++    # The gateway delivers that reply, and the operator approves it.
++    _reply(shown, state="delivered", ref="m2")
++    history = [*run.history, {"role": "user", "content": "publish it"}, {"role": "assistant", "content": shown}]
++    agent._current_turn_id = agent._travel_publication_route_turn_id = "turn-3"
++    assert arm_travel_publication_approval(agent, "yes", history, "turn-3") is True
++    assert _asks_again(agent, "turn-3") is None
++    assert travel.publish(agent, run) is None
++
++
++@pytest.mark.parametrize("restarted", [False, True])
++def test_a_delivered_preview_can_be_approved(travel, restarted):
++    run = Run(travel.raw, "run-1")
++    agent = _gateway_agent(travel)
++    if not restarted:
++        record_travel_preview(agent, run.calls, run.results)
++    _reply(f"{PREVIEW}\n\nmodel · 12s", state="delivered")
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is True
++    assert travel.publish(agent, run) is None
++
++
++def test_another_chat_or_an_older_run_with_the_same_text_does_not_count(travel):
++    _reply(PREVIEW, state="delivered")
++    run = Run(travel.raw, "run-2")
++    later = time.time() + 5
++    os.utime(run.receipt, (later, later))
++    _reply(PREVIEW, state="delivered", chat="agent:main:telegram:dm:8", ref="m3")
++    agent = _gateway_agent(travel)
++    record_travel_preview(agent, run.calls, run.results)
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is False
++    assert _asks_again(agent)
++
++
++def test_a_changed_receipt_is_reported_as_changed(travel):
++    run = Run(travel.raw, "run-1")
++    agent = _gateway_agent(travel)
++    record_travel_preview(agent, run.calls, run.results)
++    _reply(PREVIEW, state="delivered")
++    run.receipt.write_text("{}", encoding="utf-8")
++    later = time.time() + 5
++    os.utime(run.receipt, (later, later))
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is True
++    assert "changed" in travel.publish(agent, run).message
++
++
++def test_without_the_ledger_the_operator_is_told_why(travel, tmp_path):
++    (tmp_path / "hermes/config.yaml").write_text("gateway:\n  delivery_ledger: false\n", encoding="utf-8")
++    run = Run(travel.raw, "run-1")
++    agent = _gateway_agent(travel)
++    record_travel_preview(agent, run.calls, run.results)
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is False
++    assert "gateway.delivery_ledger is off" in _asks_again(agent)
++
++
++def test_an_unreadable_ledger_counts_as_not_delivered(travel, monkeypatch):
++    run = Run(travel.raw, "run-1")
++    agent = _gateway_agent(travel)
++    record_travel_preview(agent, run.calls, run.results)
++    _reply(PREVIEW, state="delivered")
++    monkeypatch.setattr(delivery_ledger, "_connect", lambda path=None: (_ for _ in ()).throw(OSError("locked")))
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is False
++
++
++def test_the_process_ledger_counts_for_an_agent_under_a_profile(travel, tmp_path):
++    run = Run(travel.raw, "run-1")
++    _reply(PREVIEW, state="delivered")
++    token = set_hermes_home_override(tmp_path / "hermes/profiles/work")
++    try:
++        (tmp_path / "hermes/profiles/work").mkdir(parents=True)
++        assert delivery_ledger.text_delivered(CHAT, PREVIEW)
++    finally:
++        reset_hermes_home_override(token)
++
++
++@pytest.mark.parametrize("accepted", [True, False])
++@pytest.mark.asyncio
++async def test_the_gateways_final_send_is_what_counts(travel, accepted):
++    from gateway.config import Platform, PlatformConfig
++    from gateway.platforms.base import BasePlatformAdapter, SendResult
++    from gateway.platforms.event import MessageEvent, MessageType
++    from gateway.session import SessionSource
++
++    class Adapter(BasePlatformAdapter):
++        async def connect(self, *, is_reconnect=False):
++            return True
++
++        async def disconnect(self):
++            return None
++
++        async def get_chat_info(self, chat_id):
++            return None
++
++        async def send(self, chat_id, content, reply_to=None, metadata=None):
++            return SendResult(success=accepted, message_id="1", error=None if accepted else "Forbidden: bot was blocked")
++
++    run = Run(travel.raw, "run-1")
++    adapter = Adapter(PlatformConfig(enabled=True), Platform.TELEGRAM)
++    source = SessionSource(platform=Platform.TELEGRAM, chat_id="7", chat_type="dm")
++    event = MessageEvent(text="plan it", message_type=MessageType.TEXT, source=source, message_id="1")
++
++    async def answer(_event):
++        return PREVIEW
++
++    adapter.set_message_handler(answer)
++    await adapter._process_message_background(event, CHAT)
++
++    agent = _gateway_agent(travel)
++    record_travel_preview(agent, run.calls, run.results)
++    assert arm_travel_publication_approval(agent, "yes", run.history, "turn-2") is accepted
 diff --git a/tests/agent/test_travel_custody.py b/tests/agent/test_travel_custody.py
 new file mode 100644
 index 0000000..e5c1d45
@@ -1562,7 +1860,7 @@ index 0000000..e5c1d45
 +    )
 +    assert decision is not None and decision.code == "travel_publication_file_write_forbidden"
 diff --git a/tests/agent/test_travel_route.py b/tests/agent/test_travel_route.py
-index 87de338..25b71d0 100644
+index 87de338..0e403c9 100644
 --- a/tests/agent/test_travel_route.py
 +++ b/tests/agent/test_travel_route.py
 @@ -4,6 +4,7 @@ from __future__ import annotations
@@ -1577,7 +1875,7 @@ index 87de338..25b71d0 100644
      prepare_travel_search_batch_outcome,
      requires_parallel_research_route,
  )
-+from agent.travel_approval import DeliveredTravelPreview
++from agent.travel_approval import TravelPreview
  from agent.travel_route import (
      TRAVEL_PUBLICATION_ALLOWED_TOOLS,
      TRAVEL_PUBLICATION_ROUTE_MARKER,
@@ -1596,13 +1894,46 @@ index 87de338..25b71d0 100644
 +    assert unapproved.code == "travel_publication_not_approved"
 +    # tests/agent/test_travel_approval.py covers how a turn gets this far.
 +    agent._travel_publication_approval_turn_id = "turn-1"
-+    agent._travel_delivered_preview = DeliveredTravelPreview(
++    agent._travel_preview = TravelPreview(
 +        "", "preview", str(receipt), hashlib.sha256(receipt.read_bytes()).hexdigest()
 +    )
 +    assert before_agent_tool_call(agent, "terminal", publish) is None
      blocked_override = before_agent_tool_call(
          agent,
          "terminal",
+diff --git a/tests/gateway/test_display_null_turn_wiring.py b/tests/gateway/test_display_null_turn_wiring.py
+index 19bcec8..f8e7c52 100644
+--- a/tests/gateway/test_display_null_turn_wiring.py
++++ b/tests/gateway/test_display_null_turn_wiring.py
+@@ -15,7 +15,7 @@ import pytest
+ from gateway.run_turn_runner import TurnRunner
+ 
+ 
+-def _wire(user_config):
++def _wire(user_config, session_key=""):
+     """Run `_wire_turn_agent_callbacks` over minimal fakes; return the agent."""
+     agent = types.SimpleNamespace()
+     ctx = types.SimpleNamespace(
+@@ -30,7 +30,9 @@ def _wire(user_config):
+         _status_callback_sync=None,
+         _event_callback_sync=None,
+         _status_adapter=None,
+-        session_key="",
++        session_key=session_key,
++        session_id="",
++        trusted_async_event=None,
+         user_config=user_config,
+         _thinking_enabled=False,
+         agent_holder=[None],
+@@ -64,3 +66,8 @@ def test_null_or_missing_display_falls_back_to_on(user_config):
+ def test_memory_notifications_setting_still_applies():
+     agent = _wire({"display": {"memory_notifications": "verbose"}})
+     assert agent.memory_notifications == "verbose"
++
++
++def test_the_agent_knows_which_ledger_key_its_replies_use():
++    """Travel approval looks up there whether the operator received the preview."""
++    assert _wire({}, session_key="agent:main:telegram:dm:7")._delivery_ledger_session_key == "agent:main:telegram:dm:7"
 -- 
 2.43.0
 
