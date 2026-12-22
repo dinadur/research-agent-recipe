@@ -1,4 +1,4 @@
-From daad5a945a9ce68c01a9f3dac09e08eaa823d980 Mon Sep 17 00:00:00 2001
+From aaeebc5a9a6758cc3889ba00fc77ffcd6becad00 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 36/37] B70: answers link only to their receipt, whatever the
@@ -21,15 +21,15 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
 ---
  agent/generic_research_route.py               |   9 +-
- agent/link_custody.py                         | 281 ++++++++++++++++++
+ agent/link_custody.py                         | 268 ++++++++++++++++++
  agent/product_route.py                        |  30 +-
  agent/quality_first_route.py                  |  43 ++-
  plugins/platforms/telegram/adapter.py         |  72 +++--
- tests/agent/test_link_custody.py              | 134 +++++++++
+ tests/agent/test_link_custody.py              | 138 +++++++++
  .../test_telegram_lazy_install_typehandler.py |   4 +-
  .../test_telegram_plain_fallback_code.py      | 125 ++++++++
  tools/send_message_senders.py                 |  20 +-
- 9 files changed, 665 insertions(+), 53 deletions(-)
+ 9 files changed, 656 insertions(+), 53 deletions(-)
  create mode 100644 agent/link_custody.py
  create mode 100644 tests/agent/test_link_custody.py
  create mode 100644 tests/gateway/test_telegram_plain_fallback_code.py
@@ -86,10 +86,10 @@ index e47ba02..3aa30e8 100644
  def generic_research_finalization_nudge(reason: str, agent: Any) -> str:
 diff --git a/agent/link_custody.py b/agent/link_custody.py
 new file mode 100644
-index 0000000..2bed48e
+index 0000000..2d95f8b
 --- /dev/null
 +++ b/agent/link_custody.py
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,268 @@
 +"""Links a chat client would make clickable in a research answer.
 +
 +An answer may link only to its receipt or frozen evidence. A client opens far
@@ -143,23 +143,11 @@ index 0000000..2bed48e
 +    "pt pw py qa re ro rs ru rw sa sb sc sd se sg sh si sk sl sm sn so sr ss st su sv sx sy sz tc td tf tg th tj "
 +    "tk tl tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw".split()
 +)
-+_COMMON_TLDS = frozenset(
-+    "academy agency app art asia auction bank bar best bet bid bio biz blog business buzz cafe cam camp capital "
-+    "cards care cash casino cat center chat cheap city claims click clinic cloud club codes coffee com community "
-+    "company computer consulting cool coupons credit cyou dance date dating deals delivery design dev diet digital "
-+    "direct directory discount doctor domains download earth education email energy engineering equipment estate "
-+    "events exchange expert express fail fans farm finance financial fit flights foo forsale forum foundation fun "
-+    "fund gallery game games gift gifts gives global gmbh gold gov group guide guru health help homes host hosting "
-+    "house icu inc info ink institute insure int international investments jobs kim land law lawyer lease legal "
-+    "life limited link live loan loans lol love ltd management market marketing markets mba media men mil mobi mom "
-+    "money monster mov museum name net network news ninja nyc one online org page partners parts party pay pet "
-+    "photo photos pics pictures pink pizza plus press pro productions promo properties property protection pub "
-+    "quest realty recipes red rent rentals repair report republican rest restaurant review reviews rip rocks run "
-+    "sale sbs school science security select services sex sexy shop shopping show singles site ski social software "
-+    "solar solutions space store stream studio style supplies supply support surf systems tax taxi team tech "
-+    "technology tel tickets tips tires today tools top tours toys trade trading training travel tube university "
-+    "uno vacations ventures vet video villas vin vip vision vote voyage wang watch webcam website wedding wiki win "
-+    "wine work works world wtf xxx xyz yoga zip zone".split()
++# Endings of file and product names that are not top-level domains, so nothing links them.
++_FILE_ENDINGS = frozenset(
++    "bat bmp cfg conf cpp css csv dll doc docx env exe gif go gz htm html ini ipynb iso jar jpeg jpg js json "
++    "jsonl jsx kt lock log mjs mkv odt pdf php png ppt pptx rtf sql svg swift tar tmp toml ts tsx txt wav webp xls "
++    "xlsx xml yaml yml".split()
 +)
 +
 +
@@ -320,13 +308,12 @@ index 0000000..2bed48e
 +
 +
 +def _is_domain(match: re.Match[str]) -> bool:
-+    tld = match.group("tld").casefold()
-+    return (
-+        tld in _COUNTRY_TLDS
-+        or tld in _COMMON_TLDS
-+        or tld.startswith("xn--")
-+        or not tld.isascii()
++    """Whether a client could link this. Lists of top-level domains go stale, so only file names are exempt."""
++
++    return bool(
++        match.group("user")
 +        or match.group("rest").startswith("/")
++        or match.group("tld").casefold() not in _FILE_ENDINGS
 +    )
 +
 +
@@ -681,10 +668,10 @@ index d81cd69..d2de62d 100644
              kwargs.update(draft_thread_kwargs)
 diff --git a/tests/agent/test_link_custody.py b/tests/agent/test_link_custody.py
 new file mode 100644
-index 0000000..e1c1140
+index 0000000..e31f88d
 --- /dev/null
 +++ b/tests/agent/test_link_custody.py
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,138 @@
 +"""Everything a chat client would open must lead to the receipt."""
 +
 +from __future__ import annotations
@@ -759,6 +746,9 @@ index 0000000..e1c1140
 +        ("Mail help@evil.shop now", "Mail `help@evil.shop` now"),
 +        ("Visit:evil.xyz", "Visit:`evil.xyz`"),
 +        ("see пример.рф", "see `пример.рф`"),
++        ("see outside.aero", "see `outside.aero`"),
++        ("see outside.somenewtld", "see `outside.somenewtld`"),
++        ("ask me@host.js", "ask `me@host.js`"),
 +        ("the site odd.unknowntld/pay", "the site `odd.unknowntld/pay`"),
 +        ("Go to example.org/login", "Go to `example.org/login`"),  # only docs.example.org is a source
 +        ("or sub.dell.com", "or `sub.dell.com`"),
@@ -782,6 +772,7 @@ index 0000000..e1c1140
 +    [
 +        "Node.js 22 and Next.js, e.g. version 3.5 in the U.S., approx. 10 a.m.",
 +        "According to www.dell.com and docs.example.org/faq, it is light.",
++        "Edit config.yaml, then open report.pdf.",
 +        "Run `pip install x.py` first",
 +        "See [Dell](https://www.dell.com/xps).",
 +    ],
