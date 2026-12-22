@@ -1,4 +1,4 @@
-From aaeebc5a9a6758cc3889ba00fc77ffcd6becad00 Mon Sep 17 00:00:00 2001
+From 97220d31faea4746751d09e74c8b499e4896395d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 36/37] B70: answers link only to their receipt, whatever the
@@ -8,8 +8,9 @@ The link checks matched https:// only. An http:// or tg:// address, a Markdown
 link to evil.example/login, or plain evil.com/login text passed them, and
 Telegram makes all of these clickable. agent/link_custody.py finds every
 explicit link. The product route unlinks those outside the receipt; the generic
-route withholds, as it already did for https. Plain domains that are not a
-source's host are shown as code, which chat clients do not link.
+route withholds, as it already did for https. A plain domain stays clickable
+only if it is a source's host on its own or a source's address. The rest is
+shown as code, which chat clients do not link.
 
 Code has to stay code for that to hold. When Telegram refuses MarkdownV2, the
 gateway and the one-shot sender resend plain text, where Telegram links domains
@@ -21,15 +22,15 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
 ---
  agent/generic_research_route.py               |   9 +-
- agent/link_custody.py                         | 268 ++++++++++++++++++
+ agent/link_custody.py                         | 276 ++++++++++++++++++
  agent/product_route.py                        |  30 +-
  agent/quality_first_route.py                  |  43 ++-
  plugins/platforms/telegram/adapter.py         |  72 +++--
- tests/agent/test_link_custody.py              | 138 +++++++++
+ tests/agent/test_link_custody.py              | 143 +++++++++
  .../test_telegram_lazy_install_typehandler.py |   4 +-
  .../test_telegram_plain_fallback_code.py      | 125 ++++++++
  tools/send_message_senders.py                 |  20 +-
- 9 files changed, 656 insertions(+), 53 deletions(-)
+ 9 files changed, 669 insertions(+), 53 deletions(-)
  create mode 100644 agent/link_custody.py
  create mode 100644 tests/agent/test_link_custody.py
  create mode 100644 tests/gateway/test_telegram_plain_fallback_code.py
@@ -86,10 +87,10 @@ index e47ba02..3aa30e8 100644
  def generic_research_finalization_nudge(reason: str, agent: Any) -> str:
 diff --git a/agent/link_custody.py b/agent/link_custody.py
 new file mode 100644
-index 0000000..2d95f8b
+index 0000000..8519251
 --- /dev/null
 +++ b/agent/link_custody.py
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,276 @@
 +"""Links a chat client would make clickable in a research answer.
 +
 +An answer may link only to its receipt or frozen evidence. A client opens far
@@ -310,17 +311,24 @@ index 0000000..2d95f8b
 +def _is_domain(match: re.Match[str]) -> bool:
 +    """Whether a client could link this. Lists of top-level domains go stale, so only file names are exempt."""
 +
++    before = match.group(0)[: match.start("host") - match.start()]
 +    return bool(
-+        match.group("user")
++        "." in before  # evil.example/page.html
++        or match.group("user")
 +        or match.group("rest").startswith("/")
 +        or match.group("tld").casefold() not in _FILE_ENDINGS
 +    )
 +
 +
 +def quiet_bare_domains(text: str, allowed: Collection[str]) -> str:
-+    """Set plain domains and mail addresses as code unless they name an admitted host exactly."""
++    """Set plain domains and mail addresses as code unless they are an admitted URL or just its host.
 +
-+    hosts = {urlsplit(url).hostname or "" for url in allowed} - {""}
++    A port, a path or a mailbox on that host is not something the evidence admitted.
++    """
++
++    sources = [url for url in allowed if "@" not in urlsplit(url).netloc]
++    hosts = {urlsplit(url).netloc.casefold() for url in sources}
++    addresses = {url.partition("://")[2].rstrip("/") for url in sources}
 +    code = _code_spans(text)
 +    skip = code + [
 +        (link.start, link.end if link.label is not None else link.start + len(_address_candidates(link.target)[-1]))
@@ -328,14 +336,15 @@ index 0000000..2d95f8b
 +    ]
 +
 +    def quiet(match: re.Match[str]) -> str:
-+        host = match.group("host").casefold()
++        shown = match.group(0).rstrip(".,;:!?_")
++        named = shown.rstrip("/")
 +        if (
 +            any(start < match.end() and match.start() < end for start, end in skip)
 +            or not _is_domain(match)
-+            or host in hosts
++            or named.casefold() in hosts
++            or named in addresses
 +        ):
 +            return match.group(0)
-+        shown = match.group(0).rstrip(".,;:!?_")
 +        rest = match.group(0)[len(shown):]
 +        # Touching other code, the added backticks would pair with its own.
 +        before = " " if paired[: match.start()].endswith("`") else ""
@@ -668,10 +677,10 @@ index d81cd69..d2de62d 100644
              kwargs.update(draft_thread_kwargs)
 diff --git a/tests/agent/test_link_custody.py b/tests/agent/test_link_custody.py
 new file mode 100644
-index 0000000..e31f88d
+index 0000000..f0b9a52
 --- /dev/null
 +++ b/tests/agent/test_link_custody.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,143 @@
 +"""Everything a chat client would open must lead to the receipt."""
 +
 +from __future__ import annotations
@@ -754,6 +763,11 @@ index 0000000..e31f88d
 +        ("or sub.dell.com", "or `sub.dell.com`"),
 +        ("or dell.com/login", "or `dell.com/login`"),  # only www.dell.com is a source
 +        ("or www.docs.example.org", "or `www.docs.example.org`"),
++        ("or docs.example.org:8080/guide", "or `docs.example.org:8080/guide`"),
++        ("or docs.example.org:8080", "or `docs.example.org:8080`"),
++        ("or docs.example.org/login", "or `docs.example.org/login`"),
++        ("ask help@docs.example.org", "ask `help@docs.example.org`"),
++        ("open evil.com/login.html", "open `evil.com/login.html`"),
 +        ("https://www.dell.com/xps'evil.com", "https://www.dell.com/xps'`evil.com`"),
 +        ("the _evil.com_ site", "the _`evil.com`_ site"),
 +        ("evil.com```\nx\n```", "`evil.com` ```\nx\n```"),
@@ -771,8 +785,8 @@ index 0000000..e31f88d
 +    "text",
 +    [
 +        "Node.js 22 and Next.js, e.g. version 3.5 in the U.S., approx. 10 a.m.",
-+        "According to www.dell.com and docs.example.org/faq, it is light.",
-+        "Edit config.yaml, then open report.pdf.",
++        "According to www.dell.com, WWW.Dell.com/ and docs.example.org/guide, it is light.",
++        "Edit config.yaml or docs/notes.txt, then open report.pdf.",
 +        "Run `pip install x.py` first",
 +        "See [Dell](https://www.dell.com/xps).",
 +    ],
