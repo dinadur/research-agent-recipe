@@ -1,4 +1,4 @@
-From 97220d31faea4746751d09e74c8b499e4896395d Mon Sep 17 00:00:00 2001
+From f0b11f5b26ceb924b2bb81ecd0077214390d0098 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 36/37] B70: answers link only to their receipt, whatever the
@@ -9,8 +9,9 @@ link to evil.example/login, or plain evil.com/login text passed them, and
 Telegram makes all of these clickable. agent/link_custody.py finds every
 explicit link. The product route unlinks those outside the receipt; the generic
 route withholds, as it already did for https. A plain domain stays clickable
-only if it is a source's host on its own or a source's address. The rest is
-shown as code, which chat clients do not link.
+only if it is a source's host on its own or a source's address. Other
+domains, IP and mail addresses, @names and /commands are shown as code, which
+chat clients do not link.
 
 Code has to stay code for that to hold. When Telegram refuses MarkdownV2, the
 gateway and the one-shot sender resend plain text, where Telegram links domains
@@ -22,15 +23,15 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
 ---
  agent/generic_research_route.py               |   9 +-
- agent/link_custody.py                         | 276 ++++++++++++++++++
+ agent/link_custody.py                         | 287 ++++++++++++++++++
  agent/product_route.py                        |  30 +-
  agent/quality_first_route.py                  |  43 ++-
  plugins/platforms/telegram/adapter.py         |  72 +++--
- tests/agent/test_link_custody.py              | 143 +++++++++
+ tests/agent/test_link_custody.py              | 150 +++++++++
  .../test_telegram_lazy_install_typehandler.py |   4 +-
  .../test_telegram_plain_fallback_code.py      | 125 ++++++++
  tools/send_message_senders.py                 |  20 +-
- 9 files changed, 669 insertions(+), 53 deletions(-)
+ 9 files changed, 687 insertions(+), 53 deletions(-)
  create mode 100644 agent/link_custody.py
  create mode 100644 tests/agent/test_link_custody.py
  create mode 100644 tests/gateway/test_telegram_plain_fallback_code.py
@@ -87,19 +88,20 @@ index e47ba02..3aa30e8 100644
  def generic_research_finalization_nudge(reason: str, agent: Any) -> str:
 diff --git a/agent/link_custody.py b/agent/link_custody.py
 new file mode 100644
-index 0000000..8519251
+index 0000000..8a01db9
 --- /dev/null
 +++ b/agent/link_custody.py
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,287 @@
 +"""Links a chat client would make clickable in a research answer.
 +
 +An answer may link only to its receipt or frozen evidence. A client opens far
 +more than ``https://`` addresses, though: other schemes, Markdown targets of any
-+kind, and plain ``example.com/login`` text. This module finds all of them.
++kind, plain ``example.com/login`` text, ``@names`` and ``/commands``. This module
++finds all of them.
 +
 +Explicit links (a Markdown target or ``scheme://``) are left for the caller to
-+strip or refuse. Plain domains are only text, so they are kept and set as code,
-+which clients do not turn into links.
++strip or refuse. The rest is only text, so it is kept and set as code, which
++clients do not turn into links.
 +
 +Code is read the way the Telegram gateway pairs backticks. Inside it, call syntax
 +and addresses such as ``postgres://db/app`` open nothing and are left alone, and so
@@ -131,10 +133,13 @@ index 0000000..8519251
 +_LINKED_URL_RE = re.compile(r"(?:https?|ftp|tg|ton)://\S+", re.IGNORECASE)
 +_BARE_DOMAIN_RE = re.compile(
 +    r"(?<![^\W_])(?<![.-])(?:[\w.~-]{0,64}/){0,8}(?P<user>[\w.+-]{1,64}@)?"
-+    r"(?P<host>(?:[^\W_](?:[\w-]{0,61}[^\W_])?\.)+(?P<tld>xn--[a-z0-9-]+|[^\W\d_]{2,24}))"
++    r"(?P<host>(?:[^\W_](?:[\w-]{0,61}[^\W_])?\.)+(?P<tld>xn--[a-z0-9-]+|[^\W\d_]{2,24})"
++    r"|\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d))"
 +    r"(?!_*[^\W_]|[@-])(?P<rest>(?::\d{1,5})?(?:[/?#][^\s<>()\[\]'\"`|*]*)?)",
 +    re.IGNORECASE,
 +)
++# Telegram also opens ``@name``, and sends ``/command`` to the bot as the operator.
++_HANDLE_RE = re.compile(r"(?<![^\W_])(?<![@/<>.`])(?:@\w{2,64}(?:[./-]\w+)*|/[A-Za-z]\w{0,63}(?![\w/<>-])(?!\.\w))")
 +_COUNTRY_TLDS = frozenset(
 +    "ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs bt bw by bz "
 +    "ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg er es et eu fi fj fk fm "
@@ -316,7 +321,7 @@ index 0000000..8519251
 +        "." in before  # evil.example/page.html
 +        or match.group("user")
 +        or match.group("rest").startswith("/")
-+        or match.group("tld").casefold() not in _FILE_ENDINGS
++        or (match.group("tld") or "").casefold() not in _FILE_ENDINGS
 +    )
 +
 +
@@ -324,11 +329,24 @@ index 0000000..8519251
 +    """Set plain domains and mail addresses as code unless they are an admitted URL or just its host.
 +
 +    A port, a path or a mailbox on that host is not something the evidence admitted.
++    ``@names`` and ``/commands`` are never evidence.
 +    """
 +
 +    sources = [url for url in allowed if "@" not in urlsplit(url).netloc]
 +    hosts = {urlsplit(url).netloc.casefold() for url in sources}
 +    addresses = {url.partition("://")[2].rstrip("/") for url in sources}
++
++    def admitted(found: str) -> bool:
++        named = found.rstrip(".,;:!?_").rstrip("/")
++        return named.casefold() in hosts or named in addresses
++
++    text = _quiet(text, _BARE_DOMAIN_RE, lambda match: _is_domain(match) and not admitted(match.group(0)))
++    return _quiet(text, _HANDLE_RE, lambda match: True)
++
++
++def _quiet(text: str, pattern: re.Pattern[str], wanted: Callable[[re.Match[str]], bool]) -> str:
++    """Set the wanted matches as code, outside existing code and explicit links."""
++
 +    code = _code_spans(text)
 +    skip = code + [
 +        (link.start, link.end if link.label is not None else link.start + len(_address_candidates(link.target)[-1]))
@@ -337,13 +355,7 @@ index 0000000..8519251
 +
 +    def quiet(match: re.Match[str]) -> str:
 +        shown = match.group(0).rstrip(".,;:!?_")
-+        named = shown.rstrip("/")
-+        if (
-+            any(start < match.end() and match.start() < end for start, end in skip)
-+            or not _is_domain(match)
-+            or named.casefold() in hosts
-+            or named in addresses
-+        ):
++        if any(start < match.end() and match.start() < end for start, end in skip) or not wanted(match):
 +            return match.group(0)
 +        rest = match.group(0)[len(shown):]
 +        # Touching other code, the added backticks would pair with its own.
@@ -356,7 +368,7 @@ index 0000000..8519251
 +        "'" if char == "`" and not any(start <= index < end for start, end in code) else char
 +        for index, char in enumerate(text)
 +    ) if text.count("`") else text
-+    quieted = _BARE_DOMAIN_RE.sub(quiet, paired)
++    quieted = pattern.sub(quiet, paired)
 +    return text if quieted == paired else quieted
 +
 +
@@ -677,10 +689,10 @@ index d81cd69..d2de62d 100644
              kwargs.update(draft_thread_kwargs)
 diff --git a/tests/agent/test_link_custody.py b/tests/agent/test_link_custody.py
 new file mode 100644
-index 0000000..f0b9a52
+index 0000000..8d5ef11
 --- /dev/null
 +++ b/tests/agent/test_link_custody.py
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,150 @@
 +"""Everything a chat client would open must lead to the receipt."""
 +
 +from __future__ import annotations
@@ -766,6 +778,12 @@ index 0000000..f0b9a52
 +        ("or docs.example.org:8080/guide", "or `docs.example.org:8080/guide`"),
 +        ("or docs.example.org:8080", "or `docs.example.org:8080`"),
 +        ("or docs.example.org/login", "or `docs.example.org/login`"),
++        ("open 198.51.100.7/login or 198.51.100.7.", "open `198.51.100.7/login` or `198.51.100.7`."),
++        ("open 198.51.100.7:8080", "open `198.51.100.7:8080`"),
++        ("ask @evil_bot, or (@evil.shop)", "ask `@evil_bot`, or (@`evil.shop`)"),
++        ("then tap /approve.", "then tap `/approve`."),
++        ("ask _@evil_bot_ now", "ask _`@evil_bot`_ now"),
++        ("/update now", "`/update` now"),
 +        ("ask help@docs.example.org", "ask `help@docs.example.org`"),
 +        ("open evil.com/login.html", "open `evil.com/login.html`"),
 +        ("https://www.dell.com/xps'evil.com", "https://www.dell.com/xps'`evil.com`"),
@@ -786,6 +804,7 @@ index 0000000..f0b9a52
 +    [
 +        "Node.js 22 and Next.js, e.g. version 3.5 in the U.S., approx. 10 a.m.",
 +        "According to www.dell.com, WWW.Dell.com/ and docs.example.org/guide, it is light.",
++        "It runs 24/7 and/or at 90 km/h, 1.2.3 or 1.2.3.4.5, in /usr/bin, a @ b.",
 +        "Edit config.yaml or docs/notes.txt, then open report.pdf.",
 +        "Run `pip install x.py` first",
 +        "See [Dell](https://www.dell.com/xps).",

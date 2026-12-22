@@ -1,4 +1,4 @@
-From 7ebd8e2cd78e06639ce2255ae1b2a84db9479b7a Mon Sep 17 00:00:00 2001
+From 6ded66978985ff1fea4d74386c64690c6e1a4230 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 21 Dec 2026 23:26:05 +0000
 Subject: [PATCH 37/37] B70: travel turns run, read, fetch and publish only
