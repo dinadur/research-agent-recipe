@@ -1,0 +1,389 @@
+From 44b7c90477c1ea144ec1c85257ef6d92bb8b47f6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:06:50 +0000
+Subject: [PATCH] B70: a research child reads only its own files
+
+A contracted parallel-research child could open any file the gateway user can
+read, such as memories/USER.md, once its skeleton was written. It also reads
+pages from the open web and may follow the links on them, so a page could have
+it spell out a short private fact by which links it opened.
+
+read_file now opens only the child's artifact, its validator and the saved copies
+of its own oversized tool results. Cached web pages stay closed, as the note on
+every shortened page already said. The child's instructions name the rule.
+
+A child's results are saved under a random prefix of its own. The folder is shared by
+every session and its files are named after the tool call, which some providers number
+from 1 each time, so without it a child could name another session's file.
+
+Links on fetched pages can still be followed: the source and citation rules
+depend on them, and without private files there is nothing to spell out.
+
+Tests: 4 new in tests/agent/test_research_read_custody.py.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01D8cFVLXKzxUK8R5tCBJnTP
+---
+ agent/research_contract.py                |  19 +++
+ agent/research_read_custody.py            |  65 +++++++++
+ agent/tool_executor.py                    |   9 +-
+ tests/agent/test_research_read_custody.py | 165 ++++++++++++++++++++++
+ tools/tool_result_storage.py              |   7 +-
+ 5 files changed, 260 insertions(+), 5 deletions(-)
+ create mode 100644 agent/research_read_custody.py
+ create mode 100644 tests/agent/test_research_read_custody.py
+
+diff --git a/agent/research_contract.py b/agent/research_contract.py
+index 2f83ade..a4c0981 100644
+--- a/agent/research_contract.py
++++ b/agent/research_contract.py
+@@ -16,6 +16,7 @@ import logging
+ import os
+ import posixpath
+ import re
++import secrets
+ import shlex
+ import subprocess
+ import sys
+@@ -3610,6 +3611,8 @@ def research_contract_prompt(contract: ResearchArtifactContract) -> str:
+         "stops them after 3 consecutive structured unusable outcomes, and "
+         "blocks new retrieval when the final 7 model iterations begin. "
+         "`read_file` and exact-path `write_file` remain available for finalization. "
++        "`read_file` opens only your artifact, its validator, and the file that an "
++        "oversized result of your own said it was saved to. "
+         "After initialization, each successful exact-path write receipt includes "
+         "bounded evidence-validator feedback so you can repair the same file in "
+         "turn. Every cited HTTPS URL must come from this child's successful "
+@@ -4041,6 +4044,8 @@ class ResearchContractController:
+         self._successful_extract_urls: set[str] = set()
+         # https URLs seen inside content this child successfully extracted
+         self._extract_content_urls: set[str] = set()
++        # Starts the file name of every oversized result of this child, and of no one else's
++        self.result_file_prefix = f"research-{secrets.token_hex(12)}-"
+         self._task_started_monotonic: float | None = None
+         self._wall_deadline_monotonic: float | None = None
+         self._last_task_write_sha256: str | None = None
+@@ -4343,6 +4348,20 @@ class ResearchContractController:
+                     )
+                 return None
+ 
++            if tool_name == "read_file":
++                from agent.research_read_custody import research_child_read_reason
++
++                read_reason = research_child_read_reason(self, args)
++                if read_reason is not None:
++                    return ResearchContractDecision(
++                        "research_read_outside_task",
++                        read_reason,
++                        status="rejected",
++                        retryable=True,
++                        executed=False,
++                    )
++                return None
++
+             if not _is_retrieval_tool(tool_name):
+                 return None
+ 
+diff --git a/agent/research_read_custody.py b/agent/research_read_custody.py
+new file mode 100644
+index 0000000..d86cd2e
+--- /dev/null
++++ b/agent/research_read_custody.py
+@@ -0,0 +1,65 @@
++"""Which files a contracted research child may open with ``read_file``.
++
++The child also reads pages from the open web, so a page must not be able to steer
++it to the gateway's own files: what it reads there can leave again through the
++links it follows. It may open its artifact, its validator and the saved copies of
++its own oversized tool results. Pages that ``web_extract`` caches stay closed, as
++the note on every shortened page says.
++"""
++from __future__ import annotations
++
++import os
++import posixpath
++from typing import Any
++
++
++def _visible(path: str) -> str:
++    """Where the active terminal backend sees a host cache path."""
++
++    from tools.credential_files import to_agent_visible_cache_path
++
++    return posixpath.normpath(to_agent_visible_cache_path(path))
++
++
++def result_file_prefix(agent: Any) -> str:
++    """What the saved copies of this agent's oversized results are named with.
++
++    Every session on this home saves them in one folder, named after the tool call,
++    and some providers number the calls of every session from 1. A child's prefix is
++    random, so its files can't be mistaken for, or replaced by, someone else's.
++    """
++
++    from agent.research_contract import get_research_controller
++
++    controller = get_research_controller(agent)
++    return controller.result_file_prefix if controller is not None else ""
++
++
++def research_child_read_reason(controller: Any, args: Any) -> str | None:
++    """Return why this read is refused, or ``None`` when it is one of the child's own."""
++
++    contract = controller.contract
++    message = (
++        "read_file opens only this child's artifact "
++        f"({contract.path!r}), its validator, and the file that an oversized result "
++        "of its own said it was saved to. Use the exact path from that result."
++    )
++    value = args.get("path") if hasattr(args, "get") else None
++    if not isinstance(value, str) or "\x00" in value or ".." in value.split("/"):
++        return message
++    path = posixpath.normpath(value)
++    if path in {contract.path, contract.validator_path}:
++        return None
++
++    from tools.tool_result_storage import STORAGE_DIR, get_spillover_dir
++
++    results = str(get_spillover_dir())
++    parent, name = posixpath.split(path)
++    # A sandbox without the cache mount keeps them in its own temp folder.
++    in_results = parent in {results, _visible(results)} or posixpath.basename(
++        parent
++    ) == posixpath.basename(STORAGE_DIR)
++    # The folder holds plain files. A link there would lead somewhere else.
++    if in_results and name.startswith(controller.result_file_prefix) and not os.path.islink(path):
++        return None
++    return message
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index 9ba69c0..7a6069b 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -1058,12 +1058,13 @@ def _commit_tool_result(
+     _status_suffix = " (error)" if is_error else ""
+     agent._touch_activity(f"tool completed: {function_name} ({tool_duration:.1f}s){_status_suffix}")
+ 
++    from agent.research_read_custody import result_file_prefix
+     persisted_result = function_result
+     if not _is_multimodal_tool_result(persisted_result):
+         persisted_result = maybe_persist_tool_result(
+             content=persisted_result,
+             tool_name=function_name,
+-            tool_use_id=tool_call_id,
++            tool_use_id=result_file_prefix(agent) + str(tool_call_id or ""),
+             env=get_active_env(effective_task_id),
+             config=budget,
+         )
+@@ -1103,7 +1104,11 @@ def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tool
+     steer marker is never truncated/discarded when enforcement replaces a result."""
+     if num_tools <= 0:
+         return
+-    enforce_turn_budget(messages[-num_tools:], env=get_active_env(effective_task_id), config=budget)
++    from agent.research_read_custody import result_file_prefix
++    enforce_turn_budget(
++        messages[-num_tools:], env=get_active_env(effective_task_id), config=budget,
++        file_prefix=result_file_prefix(agent),
++    )
+     agent._apply_pending_steer_to_tool_results(messages, num_tools)
+ 
+ 
+diff --git a/tests/agent/test_research_read_custody.py b/tests/agent/test_research_read_custody.py
+new file mode 100644
+index 0000000..3ddd9ca
+--- /dev/null
++++ b/tests/agent/test_research_read_custody.py
+@@ -0,0 +1,165 @@
++"""A contracted research child reads its own files and nothing else."""
++
++import hashlib
++import json
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++from agent import tool_executor
++from agent.research_contract import (
++    ResearchArtifactContract,
++    ResearchContractController,
++    before_agent_tool_call,
++    observe_agent_tool_result,
++)
++from tools import file_state
++from tools.budget_config import BudgetConfig
++from tools.tool_result_storage import extract_persisted_path
++
++_SKELETON = (
++    "---\nentity: Alpha\nretrieval_date: 2026-12-22\nstatus: incomplete\n---\n"
++    "- price: unverified\n"
++)
++
++
++@pytest.fixture
++def child(tmp_path, monkeypatch):
++    home = tmp_path / "home"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.delenv("TERMINAL_ENV", raising=False)
++    validator = tmp_path / "validate.py"
++    validator.write_text("raise SystemExit(0)\n", encoding="utf-8")
++    raw = validator.read_bytes()
++    controller = ResearchContractController(
++        ResearchArtifactContract(
++            path=str((tmp_path / "leg.md").resolve()),
++            fields=("price",),
++            validator_path=str(validator),
++            validator_bytes=raw,
++            validator_sha256=hashlib.sha256(raw).hexdigest(),
++            initial_exists=False,
++            initial_sha256=None,
++        )
++    )
++    agent = SimpleNamespace(
++        _current_turn_id="turn",
++        session_id="session",
++        platform="subagent",
++        _delegate_depth=1,
++        _research_contract_controller=controller,
++        iteration_budget=SimpleNamespace(remaining=60),
++    )
++    file_state.get_registry().clear()
++    controller.bind_task("read-custody")
++    path = controller.contract.path
++    args = {"path": path, "content": _SKELETON}
++    assert before_agent_tool_call(agent, "write_file", args) is None
++    Path(path).write_text(_SKELETON, encoding="utf-8")
++    file_state.note_write("read-custody", path)
++    receipt = json.dumps(
++        {
++            "success": True,
++            "resolved_path": path,
++            "files_modified": [path],
++            "bytes_written": len(_SKELETON.encode()),
++        }
++    )
++    observe_agent_tool_result(
++        agent, "write_file", args, receipt, failed=False, tool_call_id="call_write"
++    )
++    assert controller.skeleton_written
++    return SimpleNamespace(agent=agent, controller=controller, home=home, tmp=tmp_path)
++
++
++def _refused(child, path):
++    decision = before_agent_tool_call(child.agent, "read_file", {"path": path})
++    if decision is None:
++        return False
++    assert decision.code == "research_read_outside_task"
++    assert decision.retryable is True and decision.executed is False
++    return True
++
++
++def test_private_files_are_refused(child):
++    memory = child.home / "memories" / "USER.md"
++    memory.parent.mkdir()
++    memory.write_text("private\n", encoding="utf-8")
++    results = child.home / "cache" / "spillover"
++    results.mkdir(parents=True)
++    link = results / f"{child.controller.result_file_prefix}call_write.txt"
++    link.symlink_to(memory)
++    for path in (
++        str(memory),
++        "/etc/passwd",
++        "~/.ssh/config",
++        "leg.md",
++        "",
++        str(child.tmp),
++        str(results),
++        str(link),
++        f"{results}/../../memories/USER.md",
++        str(child.home / "cache" / "web" / "page-0123456789.md"),
++        None,
++    ):
++        assert _refused(child, path), path
++
++
++def test_own_artifact_and_validator_stay_readable(child):
++    contract = child.controller.contract
++    assert not _refused(child, contract.path)
++    assert not _refused(child, contract.validator_path)
++
++
++def _saved_result(controller, call_id, content, budget):
++    """Commit one finished call as the executor does; return the file its result was saved to."""
++
++    agent = MagicMock(_research_contract_controller=controller, session_id="session")
++    agent._subdirectory_hints.check_tool_call.return_value = None
++    agent._tool_result_content_for_active_model.side_effect = lambda _name, result: result
++    agent._apply_pending_steer_to_tool_results.return_value = None
++    messages = []
++    tool_executor._commit_tool_result(
++        agent,
++        messages,
++        tool_executor._ToolCallRef("web_extract", {}, "read-custody", call_id, []),
++        content,
++        budget=budget,
++        tool_duration=0.1,
++        is_error=False,
++        blocked=False,
++        effect_disposition=None,
++    )
++    tool_executor._finalize_tool_batch(agent, messages, "read-custody", 1, budget)
++    return extract_persisted_path(messages[0]["content"])
++
++
++@pytest.mark.parametrize(
++    "budget",
++    (
++        BudgetConfig(default_result_size=1000, tool_overrides={"web_extract": 1000}),
++        BudgetConfig(turn_budget=1000, tool_overrides={"web_extract": 10**9}),
++    ),
++    ids=("one-large-result", "whole-turn-too-large"),
++)
++def test_only_the_childs_own_oversized_results_are_readable(child, budget):
++    # Some providers number the calls of every session from 1.
++    others = _saved_result(None, "call_1", "private\n" * 9_000, budget)
++    own = _saved_result(child.controller, "call_1", "page\n" * 9_000, budget)
++    assert "private" in Path(others).read_text(encoding="utf-8")
++    assert "private" not in Path(own).read_text(encoding="utf-8")
++    assert not _refused(child, own)
++    assert _refused(child, others)
++    assert _refused(child, str(Path(own).with_name("call_1.txt")))
++
++
++def test_container_paths_follow_the_same_rule(child, monkeypatch):
++    monkeypatch.setenv("TERMINAL_ENV", "docker")
++    own = f"{child.controller.result_file_prefix}call_write.txt"
++    assert _refused(child, "/root/.hermes/cache/spillover/call_write.txt")
++    assert _refused(child, "/root/.hermes/memories/USER.md")
++    assert _refused(child, f"/root/{own}")
++    assert not _refused(child, f"/root/.hermes/cache/spillover/{own}")
+diff --git a/tools/tool_result_storage.py b/tools/tool_result_storage.py
+index 550106c..5508270 100644
+--- a/tools/tool_result_storage.py
++++ b/tools/tool_result_storage.py
+@@ -234,9 +234,10 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
+ 
+ 
+ def enforce_turn_budget(tool_messages: list[dict], env=None,
+-                        config: BudgetConfig = DEFAULT_BUDGET) -> list[dict]:
++                        config: BudgetConfig = DEFAULT_BUDGET, file_prefix: str = "") -> list[dict]:
+     """Layer 3: persist the largest non-persisted results first until the turn's aggregate is
+-    under budget. Mutates the list in-place and returns it."""
++    under budget. Mutates the list in-place and returns it. ``file_prefix`` starts the saved
++    files' names."""
+     sizes = [len(msg.get("content", "")) for msg in tool_messages]
+     total_size = sum(sizes)
+     candidates = [(i, size) for i, size in enumerate(sizes)
+@@ -249,7 +250,7 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
+         content = tool_messages[idx]["content"]
+         tool_use_id = tool_messages[idx].get("tool_call_id", f"budget_{idx}")
+         replacement = maybe_persist_tool_result(
+-            content=content, tool_name=_BUDGET_TOOL_NAME, tool_use_id=tool_use_id,
++            content=content, tool_name=_BUDGET_TOOL_NAME, tool_use_id=f"{file_prefix}{tool_use_id}",
+             env=env, config=config, threshold=0)
+         if replacement != content:
+             total_size += len(replacement) - size
+-- 
+2.43.0
+
